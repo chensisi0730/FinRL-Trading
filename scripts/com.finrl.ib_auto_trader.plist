@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.finrl.ib_auto_trader</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/css/miniconda3/bin/python3</string>
+        <string>/Users/css/Documents/work/stock_lianghua/FinRL_my/FinRL-Trading/scripts/ib_auto_trader.py</string>
+        <string>daemon</string>
+        <string>--cadence</string>
+        <string>daily</string>
+        <string>--market</string>
+        <string>sp500</string>
+        <string>--timeframe</string>
+        <string>1h</string>
+        <string>--budget</string>
+        <string>100000</string>
+        <string>--order-type</string>
+        <string>market</string>
+        <string>--ib-port</string>
+        <string>4002</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/css/Documents/work/stock_lianghua/FinRL_my/FinRL-Trading</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/css/Documents/work/stock_lianghua/FinRL_my/FinRL-Trading/logs/ib_auto_trader.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/css/Documents/work/stock_lianghua/FinRL_my/FinRL-Trading/logs/ib_auto_trader.log</string>
+</dict>
+</plist>

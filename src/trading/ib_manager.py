@@ -352,6 +352,61 @@ class IBManager:
         ib.sleep(1.0)
         return open_before
 
+    def cancel_orders_for_symbols(self, symbols: List[str], account_name: Optional[str] = None) -> int:
+        """仅撤销指定标的集合的未成交挂单（支持自动按订单所属 clientId 精准撤单），不影响账户其他手动挂单。"""
+        target_set = {s.upper() for s in symbols}
+        if not target_set:
+            return 0
+        acc = self._get_account(account_name)
+        ib = self.connect(acc.name)
+        try:
+            ib.reqAllOpenOrders()
+            ib.sleep(0.6)
+        except Exception:
+            pass
+
+        cancelled = 0
+        other_client_orders: Dict[int, List[int]] = {}
+
+        for t in list(ib.openTrades()):
+            if acc.account_id and t.order.account and t.order.account != acc.account_id:
+                continue
+            sym = self.from_ib_symbol(t.contract.symbol).upper()
+            status = (t.orderStatus.status or "").lower()
+            if sym in target_set and status not in ("filled", "cancelled", "apicancelled", "inactive"):
+                if t.order.clientId == acc.client_id:
+                    try:
+                        ib.cancelOrder(t.order)
+                        cancelled += 1
+                    except Exception as exc:
+                        self.logger.warning(f"撤单失败 ({sym} #{t.order.orderId}): {exc}")
+                else:
+                    other_client_orders.setdefault(int(t.order.clientId), []).append(int(t.order.orderId))
+
+        if cancelled > 0:
+            ib.sleep(0.8)
+
+        # 若存在其他 clientId 创建的同标的旧挂单，临时用对应 clientId 连接精准撤销
+        for cid, oid_list in other_client_orders.items():
+            if cid == acc.client_id:
+                continue
+            tmp_ib = IB()
+            try:
+                tmp_ib.connect(acc.host, acc.port, clientId=cid, timeout=10)
+                tmp_ib.sleep(0.5)
+                for t in list(tmp_ib.openTrades()):
+                    if int(t.order.orderId) in oid_list:
+                        tmp_ib.cancelOrder(t.order)
+                        cancelled += 1
+                tmp_ib.sleep(0.8)
+            except Exception as exc:
+                self.logger.warning(f"跨 clientId={cid} 撤单失败: {exc}")
+            finally:
+                if tmp_ib.isConnected():
+                    tmp_ib.disconnect()
+
+        return cancelled
+
     def place_order(self, order: OrderRequest, account_name: Optional[str] = None) -> OrderResponse:
         """提交订单到 IB TWS / IB Gateway。"""
         acc = self._get_account(account_name)
@@ -450,20 +505,22 @@ class IBManager:
         dry_run: bool = False,
         capital_budget: Optional[float] = None,
         preserve_unlisted: bool = True,
+        managed_symbols: Optional[List[str]] = None,
         order_type: str = "market",
         time_in_force: str = "day",
         extended_hours: bool = False,
         reference_prices: Optional[Dict[str, float]] = None,
     ) -> Dict[str, Any]:
         """
-        根据目标权重对 IB 账户执行组合再平衡（先卖后买）。
+        根据目标权重对 IB 账户执行组合再平衡（先卖淘汰/超配股，再买新晋/低配股）。
 
         Args:
             target_weights: 目标权重字典 {symbol: weight}
             account_name: 账户名
             dry_run: True 时仅生成调仓计划，不实际提交订单
             capital_budget: 分配给本策略的资金预算（美元）；为空时使用账户总净值 NetLiquidation
-            preserve_unlisted: True 时保留不在 target_weights 中的账户原有其他持仓（不强行清仓）
+            preserve_unlisted: True 时保留不在 target_weights 和 managed_symbols 中的账户原有其他持仓
+            managed_symbols: 本策略历史已建仓托管的股票列表；若某股在此列表中但不在 target_weights 中，会自动卖出清仓
             order_type: 'market' 或 'limit'
             time_in_force: 'day' 或 'gtc'
             extended_hours: 是否允许盘前盘后成交（限价单有效）
@@ -476,8 +533,9 @@ class IBManager:
             raise RuntimeError("可用策略资金预算 <= 0，无法执行再平衡")
 
         current_positions = {p["symbol"]: float(p["qty"]) for p in self.get_positions(acc.name)}
+        managed_set = set(managed_symbols or [])
         if preserve_unlisted:
-            symbols_to_manage = sorted(target_weights.keys())
+            symbols_to_manage = sorted(set(target_weights.keys()) | (managed_set & set(current_positions.keys())))
         else:
             symbols_to_manage = sorted(set(current_positions.keys()) | set(target_weights.keys()))
 
