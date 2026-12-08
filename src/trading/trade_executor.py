@@ -392,9 +392,13 @@ class TradeExecutor:
         return 0.0
 
     def _get_current_price(self, ticker: str, account_name: str) -> float:
-        """Get current price for a ticker."""
+        """Get current price for a ticker (supports both IBManager and AlpacaManager)."""
         try:
-            # Get quote from Alpaca
+            if hasattr(self.alpaca, "get_latest_price"):
+                price = self.alpaca.get_latest_price(ticker, account_name)
+                if price and price > 0:
+                    return float(price)
+            # Fallback: Get quote from Alpaca
             account = self.alpaca._get_account(account_name)
             quote = self.alpaca._api_request("GET", f"/v2/stocks/{ticker}/quotes", account=account)
             return float(quote['askprice'])  # Use ask price for buying
@@ -448,8 +452,16 @@ class TradeExecutor:
 
 
 # Utility functions
-def create_trade_executor_from_env() -> TradeExecutor:
-    """Create trade executor from environment variables."""
+def create_trade_executor_from_env(broker: Optional[str] = None) -> TradeExecutor:
+    """Create trade executor from environment variables (supports 'ib' and 'alpaca')."""
+    selected_broker = (broker or os.getenv("TRADING_BROKER", "ib")).lower()
+    if selected_broker == "ib":
+        from src.trading.ib_manager import IBManager, create_ib_account_from_env
+
+        account = create_ib_account_from_env()
+        ib_manager = IBManager([account])
+        return TradeExecutor(ib_manager)
+
     from src.trading.alpaca_manager import create_alpaca_account_from_env
 
     account = create_alpaca_account_from_env()

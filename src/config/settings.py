@@ -39,6 +39,18 @@ class AlpacaSettings(BaseSettings):
         env_prefix = "APCA_"
 
 
+class IBSettings(BaseSettings):
+    """Interactive Brokers (TWS / IB Gateway) configuration settings."""
+    host: str = "127.0.0.1"
+    port: int = 4002  # 4002: IB Gateway Paper, 7497: TWS Paper, 4001/7496: Live
+    client_id: int = 1
+    account_id: Optional[str] = None
+    use_paper_trading: bool = True
+
+    class Config:
+        env_prefix = "IB_"
+
+
 class WRDSSettings(BaseSettings):
     """WRDS database configuration settings."""
     username: Optional[str] = None
@@ -112,6 +124,7 @@ class StrategySettings(BaseSettings):
 
 class TradingSettings(BaseSettings):
     """Trading configuration settings."""
+    broker: str = "ib"  # 'ib' or 'alpaca'
     max_order_value: float = 100000.0
     max_portfolio_turnover: float = 0.5
     min_order_size: float = 100.0
@@ -156,6 +169,7 @@ class FinRLSettings(BaseSettings):
     # Sub-settings
     database: DatabaseSettings = DatabaseSettings()
     alpaca: AlpacaSettings = AlpacaSettings()
+    ib: IBSettings = IBSettings()
     wrds: WRDSSettings = WRDSSettings()
     fmp: FMPSettings = FMPSettings()
     openai: OpenAISettings = OpenAISettings()
