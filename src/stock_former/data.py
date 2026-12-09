@@ -1,0 +1,203 @@
+"""Panel construction: raw daily OHLCV for ~500 stocks -> GPU-ready tensors.
+
+Output (cached to ``{data_dir}/panel.npz``):
+    feats   [D, N, F] float16  cross-sectionally z-scored daily features
+    market  [D, M]    float32  market-wide context (not cross-sectionally normalised)
+    y_main  [D, N]    float32  rank-gaussianised forward return t+1 -> t+1+H  (NaN if unknown)
+    y_aux   [D, N]    float32  same for 5-day horizon
+    eligible[D, N]    bool     usable as an input/target at date t
+    ret_next[D, N]    float32  simple return t+1 -> t+2 (what a signal at close t earns, 1-day delay)
+    spy     [D]       float32  SPY adj close (NaN if missing)
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Dict
+
+import numpy as np
+import pandas as pd
+
+from .config import SFConfig
+
+FEATURES = [
+    "r1", "r5", "r21", "r63", "r126", "r252", "mom12_1",
+    "vol21", "vol63", "r1_norm", "hl21", "dollar_vol", "vol_z",
+    "ma50_gap", "ma200_gap", "hi252_gap", "beta60", "corr60", "rsi14", "maxret21",
+]
+MARKET = ["mkt_r21", "mkt_r63", "mkt_vol21", "spy_ma200", "breadth_ma200", "disp21"]
+
+
+def _norm_ticker(t: str) -> str:
+    return str(t).upper().replace("-", ".").replace("/", ".")
+
+
+def _xs_zscore(a: np.ndarray, clip: float = 5.0) -> np.ndarray:
+    """Cross-sectional (per date, axis=1) robust z-score, NaN-safe."""
+    med = np.nanmedian(a, axis=1, keepdims=True)
+    mad = np.nanmedian(np.abs(a - med), axis=1, keepdims=True) * 1.4826 + 1e-8
+    z = np.clip((a - med) / mad, -clip, clip)
+    return z
+
+
+def _rank_gauss(a: np.ndarray) -> np.ndarray:
+    """Per-row rank -> centred uniform scaled to unit variance; NaN preserved."""
+    out = np.full_like(a, np.nan, dtype=np.float32)
+    df = pd.DataFrame(a)
+    r = df.rank(axis=1, pct=True)
+    cnt = df.notna().sum(axis=1).to_numpy()[:, None]
+    # map (0,1] -> centred, scale by sqrt(12)
+    u = (r.to_numpy() - 0.5 / np.maximum(cnt, 1)) - 0.5
+    out[:] = (u * np.sqrt(12.0)).astype(np.float32)
+    return out
+
+
+def _rsi(close: pd.DataFrame, n: int = 14) -> pd.DataFrame:
+    d = close.diff()
+    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    return 100 - 100 / (1 + up / (dn + 1e-12))
+
+
+def _membership(cfg: SFConfig, dates: pd.DatetimeIndex, tickers) -> np.ndarray:
+    m = pd.read_csv(cfg.membership_csv)
+    m["date"] = pd.to_datetime(m["date"])
+    m = m.sort_values("date")
+    col = {t: j for j, t in enumerate(tickers)}
+    rows = np.zeros((len(m), len(tickers)), dtype=bool)
+    for i, s in enumerate(m["tickers"].astype(str)):
+        for t in s.split(","):
+            j = col.get(_norm_ticker(t))
+            if j is not None:
+                rows[i, j] = True
+    mem = pd.DataFrame(rows, index=m["date"]).reindex(dates, method="ffill").fillna(False)
+    return mem.to_numpy(dtype=bool)
+
+
+def build_panel(cfg: SFConfig) -> Path:
+    t0 = time.time()
+    raw = pd.read_csv(cfg.raw_csv, usecols=["date", "ticker", "high", "low", "close", "adj_close", "volume"],
+                      parse_dates=["date"])
+    raw = raw[raw["date"] >= pd.Timestamp(cfg.start) - pd.Timedelta(days=400)]
+    raw["ticker"] = raw["ticker"].map(_norm_ticker)
+    raw = raw.drop_duplicates(["date", "ticker"])
+    piv = {c: raw.pivot(index="date", columns="ticker", values=c).sort_index()
+           for c in ["high", "low", "close", "adj_close", "volume"]}
+    adj = piv["adj_close"]
+    # trading calendar = days where most names traded
+    keep = adj.notna().sum(axis=1) >= max(50, int(0.3 * adj.notna().sum(axis=1).max()))
+    adj = adj[keep]
+    for k in piv:
+        piv[k] = piv[k].reindex(adj.index)
+    tickers = list(adj.columns)
+    dates = adj.index
+    print(f"[panel] raw pivot {adj.shape} in {time.time() - t0:.1f}s")
+
+    px = adj.where(adj > 0)
+    logp = np.log(px)
+    r1 = logp.diff()
+    mkt = r1.mean(axis=1)                       # equal-weight market log return
+
+    def lag(n):
+        return logp - logp.shift(n)
+
+    f: Dict[str, pd.DataFrame] = {}
+    f["r1"] = r1
+    f["r5"] = lag(5)
+    f["r21"] = lag(21)
+    f["r63"] = lag(63)
+    f["r126"] = lag(126)
+    f["r252"] = lag(252)
+    f["mom12_1"] = f["r252"] - f["r21"]
+    f["vol21"] = r1.rolling(21, min_periods=15).std()
+    f["vol63"] = r1.rolling(63, min_periods=40).std()
+    f["r1_norm"] = r1 / (f["vol63"] + 1e-6)
+    hl = (piv["high"] - piv["low"]) / piv["close"]
+    f["hl21"] = hl.rolling(21, min_periods=15).mean()
+    dv = np.log1p(piv["close"] * piv["volume"])
+    f["dollar_vol"] = dv.rolling(21, min_periods=15).mean()
+    lv = np.log1p(piv["volume"])
+    f["vol_z"] = lv - lv.rolling(63, min_periods=40).mean()
+    f["ma50_gap"] = px / px.rolling(50, min_periods=40).mean() - 1
+    f["ma200_gap"] = px / px.rolling(200, min_periods=150).mean() - 1
+    f["hi252_gap"] = px / px.rolling(252, min_periods=200).max() - 1
+    mvar = mkt.rolling(60, min_periods=40).var()
+    cov = r1.rolling(60, min_periods=40).cov(mkt)
+    f["beta60"] = cov.div(mvar, axis=0)
+    f["corr60"] = r1.rolling(60, min_periods=40).corr(mkt)
+    f["rsi14"] = _rsi(px) / 100.0
+    f["maxret21"] = r1.rolling(21, min_periods=15).max()
+    print(f"[panel] features in {time.time() - t0:.1f}s")
+
+    D, N = adj.shape
+    feats = np.zeros((D, N, len(FEATURES)), dtype=np.float16)
+    for k, name in enumerate(FEATURES):
+        z = _xs_zscore(f[name].to_numpy(dtype=np.float64))
+        feats[:, :, k] = np.nan_to_num(z, nan=0.0).astype(np.float16)
+
+    # eligibility: priced today, enough history, (optionally) index member
+    hist = px.notna().rolling(cfg.min_history, min_periods=1).sum().to_numpy() >= cfg.min_history
+    eligible = px.notna().to_numpy() & hist & np.isfinite(f["vol63"].to_numpy())
+    if cfg.use_membership:
+        mem = _membership(cfg, dates, tickers)
+        print(f"[panel] membership: avg {mem.sum(1).mean():.0f} of {N} tickers in S&P 500 per day")
+        eligible &= mem
+
+    # labels: signal at close t, enter at close t+1 (1-day delay)
+    H = cfg.horizon
+    fwd = (px.shift(-(1 + H)) / px.shift(-1) - 1).to_numpy()
+    fwd5 = (px.shift(-6) / px.shift(-1) - 1).to_numpy()
+    fwd = np.where(eligible, fwd, np.nan)
+    fwd5 = np.where(eligible, fwd5, np.nan)
+    y_main = _rank_gauss(fwd)
+    y_aux = _rank_gauss(fwd5)
+    ret_next = (px.shift(-2) / px.shift(-1) - 1).to_numpy()
+    ret_next = np.nan_to_num(np.clip(ret_next, -0.9, 3.0), nan=0.0).astype(np.float32)
+
+    # market context
+    spy = pd.Series(np.nan, index=dates)
+    try:
+        sp = pd.read_parquet(cfg.spy_parquet)
+        sp = sp[sp["ticker"] == "SPY"].set_index("date")["adj_close"]
+        sp.index = pd.to_datetime(sp.index)
+        spy = sp.reindex(dates).ffill(limit=3)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[panel] SPY unavailable ({exc}); trend gate disabled")
+    mc = np.exp(mkt.fillna(0).cumsum())
+    elig_px = px.where(eligible)
+    market = pd.DataFrame({
+        "mkt_r21": np.log(mc / mc.shift(21)),
+        "mkt_r63": np.log(mc / mc.shift(63)),
+        "mkt_vol21": mkt.rolling(21).std() * np.sqrt(252),
+        "spy_ma200": spy / spy.rolling(200, min_periods=150).mean() - 1,
+        "breadth_ma200": (elig_px > px.rolling(200, min_periods=150).mean()).sum(1) / np.maximum(eligible.sum(1), 1),
+        "disp21": f["r21"].where(eligible).std(axis=1),
+    }, index=dates)
+    market = market.fillna(0.0)
+    market = (market - market.expanding(252).mean()) / (market.expanding(252).std() + 1e-8)
+    market = market.fillna(0.0).clip(-5, 5).to_numpy(dtype=np.float32)
+
+    start_mask = dates >= pd.Timestamp(cfg.start)
+    sl = np.argmax(start_mask)
+    out = Path(cfg.data_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "panel.npz"
+    np.savez(
+        path,
+        feats=feats[sl:], market=market[sl:], y_main=y_main[sl:], y_aux=y_aux[sl:],
+        eligible=eligible[sl:], ret_next=ret_next[sl:], spy=spy.to_numpy(dtype=np.float32)[sl:],
+        dates=np.array([str(d.date()) for d in dates[sl:]]), tickers=np.array(tickers),
+        feature_names=np.array(FEATURES), market_names=np.array(MARKET),
+    )
+    print(f"[panel] saved {path}  D={D - sl} N={N} F={len(FEATURES)}  "
+          f"avg eligible/day={eligible[sl:].sum(1).mean():.0f}  ({time.time() - t0:.1f}s)")
+    return path
+
+
+def load_panel(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]:
+    path = Path(cfg.data_dir) / "panel.npz"
+    if rebuild or not path.exists():
+        build_panel(cfg)
+    z = np.load(path, allow_pickle=False)
+    return {k: z[k] for k in z.files}

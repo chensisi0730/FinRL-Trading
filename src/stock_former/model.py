@@ -1,0 +1,81 @@
+"""StockFormer: per-stock temporal Transformer (PatchTST-style) + cross-sectional Transformer.
+
+Input  x    [B, L, N, F]  B dates, L lookback days, N stocks, F features
+       mask [B, N]        True = stock eligible on that date
+       mkt  [B, M]        market context
+Output score [B, N]       cross-sectional attractiveness (higher = buy)
+       aux   [B, N]       auxiliary short-horizon score
+
+Why this architecture for an RTX 5090:
+  * Every (date, stock) pair becomes a 16-token sequence, so one step processes
+    B*N*16 ≈ 0.5M tokens -> large, dense bf16 GEMMs that saturate tensor cores.
+  * Attention goes through ``F.scaled_dot_product_attention`` (Flash / mem-efficient kernels).
+  * The cross-sectional stage lets each stock attend to all ~500 peers on the
+    same day (relative value, sector co-movement) — something a per-asset RL
+    policy cannot express cheaply.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Block(nn.Module):
+    """Pre-norm transformer block using SDPA (Flash attention when no mask)."""
+
+    def __init__(self, d: int, heads: int, dropout: float):
+        super().__init__()
+        self.heads = heads
+        self.n1 = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d)
+        self.proj = nn.Linear(d, d)
+        self.n2 = nn.LayerNorm(d)
+        self.ff = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Dropout(dropout), nn.Linear(4 * d, d))
+        self.drop = nn.Dropout(dropout)
+        self.p = dropout
+
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+        B, T, D = x.shape
+        q, k, v = self.qkv(self.n1(x)).view(B, T, 3, self.heads, D // self.heads).permute(2, 0, 3, 1, 4)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask,
+                                           dropout_p=self.p if self.training else 0.0)
+        x = x + self.drop(self.proj(a.transpose(1, 2).reshape(B, T, D)))
+        return x + self.drop(self.ff(self.n2(x)))
+
+
+class StockFormer(nn.Module):
+    def __init__(self, n_features: int, n_market: int, lookback: int = 64, patch: int = 4,
+                 d_model: int = 256, t_layers: int = 3, x_layers: int = 2, heads: int = 8,
+                 dropout: float = 0.15):
+        super().__init__()
+        assert lookback % patch == 0
+        self.patch = patch
+        self.n_tok = lookback // patch
+        self.embed = nn.Linear(n_features * patch, d_model)
+        self.pos = nn.Parameter(torch.randn(1, self.n_tok, d_model) * 0.02)
+        self.cls = nn.Parameter(torch.zeros(1, 1, d_model))
+        self.t_blocks = nn.ModuleList([Block(d_model, heads, dropout) for _ in range(t_layers)])
+        self.t_norm = nn.LayerNorm(d_model)
+        self.mkt = nn.Sequential(nn.Linear(n_market, d_model), nn.GELU(), nn.Linear(d_model, d_model))
+        self.x_blocks = nn.ModuleList([Block(d_model, heads, dropout) for _ in range(x_layers)])
+        self.x_norm = nn.LayerNorm(d_model)
+        self.head = nn.Linear(d_model, 2)  # [main score, aux score]
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor, mkt: torch.Tensor):
+        B, L, N, Fe = x.shape
+        # [B, L, N, F] -> [B*N, n_tok, patch*F]
+        h = x.permute(0, 2, 1, 3).reshape(B * N, self.n_tok, self.patch * Fe)
+        h = self.embed(h) + self.pos
+        h = torch.cat([self.cls.expand(B * N, -1, -1), h], dim=1)
+        for blk in self.t_blocks:
+            h = blk(h)
+        h = self.t_norm(h[:, 0]).view(B, N, -1)          # per-stock embedding
+        h = h + self.mkt(mkt).unsqueeze(1)
+        # cross-sectional attention; ineligible stocks are hidden as keys
+        am = mask[:, None, None, :]                       # [B,1,1,N] bool, True = attend
+        for blk in self.x_blocks:
+            h = blk(h, attn_mask=am)
+        out = self.head(self.x_norm(h)).float()
+        return out[..., 0], out[..., 1]

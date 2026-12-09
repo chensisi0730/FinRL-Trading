@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""GPU cross-sectional Transformer (StockFormer): prepare / walkforward / train / signal / tune / execute.
+
+Examples:
+  /home/css/miniconda3/bin/python3 scripts/run_stockformer.py prepare
+  /home/css/miniconda3/bin/python3 scripts/run_stockformer.py walkforward --quick
+  /home/css/miniconda3/bin/python3 scripts/run_stockformer.py tune
+  /home/css/miniconda3/bin/python3 scripts/run_stockformer.py walkforward --batch-dates 96 --ensemble 3
+  /home/css/miniconda3/bin/python3 scripts/run_stockformer.py train
+  /home/css/miniconda3/bin/python3 scripts/run_stockformer.py execute --dry-run --budget 100000 --ib-port 4002
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+os.chdir(ROOT)
+sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import torch  # noqa: E402
+
+from src.stock_former import SFConfig  # noqa: E402
+from src.stock_former import data as data_mod  # noqa: E402
+
+
+def configure_cuda() -> None:
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
+
+def require_gpu(cfg: SFConfig) -> None:
+    if cfg.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("CUDA not available; pass --device cpu or use /home/css/miniconda3/bin/python3")
+    if cfg.device == "cuda":
+        configure_cuda()
+        name = torch.cuda.get_device_name(0)
+        total = torch.cuda.get_device_properties(0).total_memory / 2**30
+        cap = torch.cuda.get_device_capability(0)
+        print(f"GPU: {name} (sm_{cap[0]}{cap[1]})  {total:.1f} GiB  torch {torch.__version__}", flush=True)
+
+
+def build_cfg(args) -> SFConfig:
+    cfg = SFConfig()
+    if args.batch_dates:
+        cfg.batch_dates = args.batch_dates
+    if args.epochs:
+        cfg.epochs = args.epochs
+    if args.d_model:
+        cfg.d_model = args.d_model
+    if args.t_layers:
+        cfg.t_layers = args.t_layers
+    if args.x_layers is not None:
+        cfg.x_layers = args.x_layers
+    if args.heads:
+        cfg.heads = args.heads
+    if args.lookback:
+        cfg.lookback = args.lookback
+    if args.horizon:
+        cfg.horizon = args.horizon
+    if args.lr:
+        cfg.lr = args.lr
+    if args.ensemble:
+        cfg.ensemble = args.ensemble
+    if args.top_k:
+        cfg.top_k = args.top_k
+    if args.hold_buffer is not None:
+        cfg.hold_buffer = args.hold_buffer
+    if args.rebalance_days:
+        cfg.rebalance_days = args.rebalance_days
+    if args.cost_bps is not None:
+        cfg.cost_bps = args.cost_bps
+    if args.no_membership:
+        cfg.use_membership = False
+    if args.trend_gate:
+        cfg.trend_gate = True
+    if args.gate_exposure is not None:
+        cfg.gate_exposure = args.gate_exposure
+    if args.years:
+        cfg.test_years = [int(y) for y in args.years.split(",")]
+    if args.out_dir:
+        cfg.out_dir = args.out_dir
+    if args.data_dir:
+        cfg.data_dir = args.data_dir
+    cfg.device = args.device
+    cfg.compile = bool(args.compile)
+    if args.quick:
+        cfg.epochs = min(cfg.epochs, 2)
+        cfg.ensemble = 1
+        cfg.test_years = [2025, 2026]
+        cfg.patience = 2
+        cfg.warmup_steps = 10
+    return cfg
+
+
+def run_tune(cfg: SFConfig, panel) -> None:
+    """Benchmark batch_dates / d_model / compile on RTX 5090 to find sweet-spot GPU saturation."""
+    from src.stock_former.train import GPUMonitor, GPUPanel, _fold_indices, train_one
+
+    device = torch.device(cfg.device)
+    gp = GPUPanel(panel, device)
+    dates = pd.to_datetime(panel["dates"])
+    fi = _fold_indices(dates, 2025, cfg, gp)
+    assert fi is not None
+    train_idx, val_idx, _ = fi
+
+    candidates = [
+        {"batch_dates": 48, "d_model": 256, "t_layers": 3, "x_layers": 2, "heads": 8, "compile": False},
+        {"batch_dates": 64, "d_model": 256, "t_layers": 3, "x_layers": 2, "heads": 8, "compile": False},
+        {"batch_dates": 80, "d_model": 256, "t_layers": 3, "x_layers": 2, "heads": 8, "compile": False},
+        {"batch_dates": 64, "d_model": 320, "t_layers": 3, "x_layers": 2, "heads": 8, "compile": False},
+        {"batch_dates": 64, "d_model": 256, "t_layers": 3, "x_layers": 2, "heads": 8, "compile": True},
+    ]
+    rows = []
+    for c in candidates:
+        sub = SFConfig(**{**cfg.__dict__, **c, "epochs": 3, "patience": 3, "warmup_steps": 15})
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        tag = f"B={c['batch_dates']} d={c['d_model']} L={c['t_layers']}+{c['x_layers']} compile={c['compile']}"
+        print(f"\n=== Tune: {tag} ===", flush=True)
+        try:
+            t0 = time.time()
+            with GPUMonitor(interval=0.25) as mon:
+                _, vic, st = train_one(sub, gp, train_idx, val_idx, seed=cfg.seed, log_prefix="  ")
+            wall = time.time() - t0
+            mem_gib = torch.cuda.max_memory_allocated() / 2**30
+            a = np.array(mon.samples) if mon.samples else np.zeros((1, 3))
+            busy = a[a[:, 0] > 5]
+            util_busy = float(busy[:, 0].mean()) if len(busy) else 0.0
+            pwr_max = float(a[:, 2].max())
+            pwr_busy = float(busy[:, 2].mean()) if len(busy) else 0.0
+            rows.append({
+                **c,
+                "M_tok_s": round(st["tok_per_s"] / 1e6, 2),
+                "util_busy_%": round(util_busy, 1),
+                "pwr_busy_W": round(pwr_busy, 0),
+                "pwr_max_W": round(pwr_max, 0),
+                "peak_GiB": round(mem_gib, 2),
+                "wall_s": round(wall, 1),
+                "val_ic": round(vic, 4),
+            })
+            print("  " + mon.summary(), flush=True)
+        except torch.cuda.OutOfMemoryError:
+            print(f"  OOM at {tag}", flush=True)
+            rows.append({**c, "M_tok_s": 0.0, "util_busy_%": -1.0, "peak_GiB": -1.0})
+            torch.cuda.empty_cache()
+
+    df = pd.DataFrame(rows)
+    out = Path(cfg.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out / "gpu_tune_benchmark.csv", index=False)
+    print("\n=== GPU Throughput Benchmark Summary ===")
+    print(df.to_string(index=False), flush=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="StockFormer GPU cross-sectional stock selector")
+    ap.add_argument(
+        "command",
+        choices=["prepare", "walkforward", "train", "signal", "rebacktest", "tune", "execute", "all"],
+    )
+    ap.add_argument("--rebuild", action="store_true", help="force rebuild panel.npz")
+    ap.add_argument("--batch-dates", type=int)
+    ap.add_argument("--epochs", type=int)
+    ap.add_argument("--d-model", type=int)
+    ap.add_argument("--t-layers", type=int)
+    ap.add_argument("--x-layers", type=int)
+    ap.add_argument("--heads", type=int)
+    ap.add_argument("--lookback", type=int)
+    ap.add_argument("--horizon", type=int)
+    ap.add_argument("--lr", type=float)
+    ap.add_argument("--ensemble", type=int)
+    ap.add_argument("--top-k", type=int)
+    ap.add_argument("--hold-buffer", type=float)
+    ap.add_argument("--rebalance-days", type=int)
+    ap.add_argument("--cost-bps", type=float)
+    ap.add_argument("--no-membership", action="store_true", help="disable S&P 500 historical membership filter")
+    ap.add_argument("--trend-gate", action="store_true", help="scale equity exposure when SPY < MA200")
+    ap.add_argument("--gate-exposure", type=float, help="exposure when trend gate is off (default 0.0)")
+    ap.add_argument("--years", help="comma-separated OOS test years")
+    ap.add_argument("--out-dir", help="override output directory")
+    ap.add_argument("--data-dir", help="override data directory")
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--compile", action="store_true", help="torch.compile the model")
+    ap.add_argument("--quick", action="store_true", help="smoke-test run (2 folds, 2 epochs, 1 seed)")
+    # IBKR execution
+    ap.add_argument("--ib-port", type=int, default=4002)
+    ap.add_argument("--budget", type=float, default=100_000.0)
+    ap.add_argument("--order-type", choices=["market", "limit"], default="limit")
+    ap.add_argument("--dry-run", action="store_true", default=True)
+    ap.add_argument("--execute", action="store_true", help="submit real IB orders")
+    ap.add_argument("--allow-live", action="store_true", help="allow non-paper IB port")
+    args = ap.parse_args()
+
+    cfg = build_cfg(args)
+
+    if args.command == "prepare":
+        data_mod.build_panel(cfg)
+        return
+
+    if args.command == "execute":
+        from src.stock_former.execute import execute
+        execute(
+            cfg,
+            ib_port=args.ib_port,
+            budget=args.budget,
+            dry_run=not args.execute,
+            allow_live=args.allow_live,
+            order_type=args.order_type,
+        )
+        return
+
+    require_gpu(cfg)
+    panel = data_mod.load_panel(cfg, rebuild=args.rebuild)
+    print(
+        f"Panel: D={len(panel['dates'])} ({panel['dates'][0]}..{panel['dates'][-1]}) "
+        f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} "
+        f"avg_elig={panel['eligible'].sum(1).mean():.0f}",
+        flush=True,
+    )
+
+    from src.stock_former import train as train_mod
+
+    if args.command == "tune":
+        run_tune(cfg, panel)
+    elif args.command == "walkforward":
+        train_mod.walk_forward(cfg, panel)
+    elif args.command == "train":
+        models = train_mod.train_final(cfg, panel)
+        train_mod.latest_signal(cfg, panel, models)
+    elif args.command == "signal":
+        models = train_mod.load_final(cfg, torch.device(cfg.device))
+        train_mod.latest_signal(cfg, panel, models)
+    elif args.command == "rebacktest":
+        train_mod.rebacktest_saved(cfg, panel)
+    elif args.command == "all":
+        train_mod.walk_forward(cfg, panel)
+        models = train_mod.train_final(cfg, panel)
+        train_mod.latest_signal(cfg, panel, models)
+
+    if cfg.device == "cuda" and torch.cuda.is_available():
+        print(f"GPU peak memory: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB", flush=True)
+
+
+if __name__ == "__main__":
+    main()
