@@ -1,0 +1,760 @@
+"""OpenAI-compatible local LLM (qwen3.8) news collector, cache, and batch sentiment scorer.
+
+Key guarantees:
+1. Strict US market close alignment (16:00 America/New_York): post-close and weekend/holiday
+   news rolls forward to the NEXT trading day to eliminate look-ahead bias.
+2. Multi-source free + paid news retrieval: Yahoo Finance JSON/RSS, Google News RSS
+   (including historical ``after:/before:`` windows), FMP (if ``FMP_API_KEY`` is set),
+   and existing ``finrl_trading.db`` SQLite ``news_articles`` records.
+3. Persistent SQLite cache (``data/stock_former/news_sentiment_cache.sqlite``) with headline
+   deduplication and multi-article packed JSON prompts against ``qwen3.8`` (thinking disabled
+   for low-latency structured output).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import email.utils
+import hashlib
+import html
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import requests
+
+logger = logging.getLogger(__name__)
+
+NY_TZ = ZoneInfo("America/New_York")
+DEFAULT_BASE_URL = "https://cline.ssdsadasfdasf.xyz/v1"
+DEFAULT_API_KEY = "sk-56fb1e6cb2b743248091517b76f1ffee"
+DEFAULT_MODEL = "qwen3.8"
+
+
+@dataclass
+class LLMConfig:
+    """OpenAI-compatible LLM endpoint configuration."""
+
+    base_url: str = os.getenv("OPENAI_BASE_URL", DEFAULT_BASE_URL)
+    api_key: str = os.getenv("OPENAI_API_KEY", DEFAULT_API_KEY)
+    model: str = os.getenv("OPENAI_MODEL", DEFAULT_MODEL)
+    timeout: int = int(os.getenv("OPENAI_REQUEST_TIMEOUT", "45"))
+    batch_size: int = 12
+    max_workers: int = 4
+    max_retries: int = 2
+    disable_thinking: bool = True
+
+
+def norm_ticker(ticker: str) -> str:
+    """Normalise ticker symbol across Yahoo / S&P 500 panel conventions (e.g. BRK-B -> BRK.B)."""
+    return str(ticker).strip().upper().replace("-", ".").replace("/", ".")
+
+
+def yahoo_ticker(ticker: str) -> str:
+    """Convert internal ticker (BRK.B) to Yahoo query format (BRK-B)."""
+    return str(ticker).strip().upper().replace(".", "-")
+
+
+def normalize_headline(title: str) -> str:
+    """Canonicalize headline for cross-syndication deduplication."""
+    t = html.unescape(str(title or "")).strip()
+    # Strip trailing ' - Publisher' common in Google/Yahoo RSS
+    if " - " in t:
+        parts = t.rsplit(" - ", 1)
+        if len(parts[1]) <= 35:
+            t = parts[0]
+    t = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", t.lower()).strip()
+    return re.sub(r"\s+", " ", t)
+
+
+def make_article_id(ticker: str, title: str, pub_utc: datetime) -> str:
+    """Deterministic hash per (ticker, canonical_headline, UTC calendar week)."""
+    canon = normalize_headline(title)
+    iso_year, iso_week, _ = pub_utc.isocalendar()
+    raw = f"{norm_ticker(ticker)}|{canon}|{iso_year}-W{iso_week:02d}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def parse_timestamp_utc(value: Any) -> Optional[datetime]:
+    """Parse epoch seconds, RFC-2822 RSS pubDate, or ISO-8601 string into UTC datetime."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        if ts <= 0:
+            return None
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+    s = str(value).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return parse_timestamp_utc(int(s))
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        dt_pd = pd.to_datetime(s, utc=True)
+        if pd.isna(dt_pd):
+            return None
+        return dt_pd.to_pydatetime()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def align_to_trading_date(
+    pub_utc: datetime,
+    trading_dates: Optional[Sequence[str]] = None,
+    market_close_hour_et: int = 16,
+) -> str:
+    """Map UTC publish time to the first US trading session whose close can observe it.
+
+    Rule (zero look-ahead bias):
+    - Convert ``pub_utc`` to ``America/New_York``.
+    - If published BEFORE 16:00 ET on day D, its earliest observable daily close is D
+      (so a close-of-D signal entering at D+1 can legally use it).
+    - If published AT OR AFTER 16:00 ET on day D (after-hours earnings/news), shift to D+1.
+    - Snap forward to the first date in ``trading_dates`` >= candidate date (or skip Sat/Sun
+      when no calendar array is supplied).
+    """
+    if pub_utc.tzinfo is None:
+        pub_utc = pub_utc.replace(tzinfo=timezone.utc)
+    dt_et = pub_utc.astimezone(NY_TZ)
+    cand = dt_et.date()
+    if dt_et.hour >= market_close_hour_et:
+        cand = cand + timedelta(days=1)
+
+    cand_str = cand.strftime("%Y-%m-%d")
+    if trading_dates is not None and len(trading_dates) > 0:
+        arr = np.asarray(trading_dates, dtype="U10")
+        idx = int(np.searchsorted(arr, cand_str, side="left"))
+        if idx < len(arr):
+            return str(arr[idx])
+        # Beyond the last cached panel date -> snap to next weekday
+    while cand.weekday() >= 5:
+        cand = cand + timedelta(days=1)
+    return cand.strftime("%Y-%m-%d")
+
+
+class NewsSentimentCache:
+    """Thread-safe SQLite store for raw & LLM-scored news articles."""
+
+    def __init__(self, db_path: str | Path = "data/stock_former/news_sentiment_cache.sqlite"):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS articles (
+                    article_id TEXT PRIMARY KEY,
+                    ticker TEXT NOT NULL,
+                    published_utc TEXT NOT NULL,
+                    effective_date TEXT NOT NULL,
+                    source TEXT,
+                    publisher TEXT,
+                    title TEXT NOT NULL,
+                    summary TEXT,
+                    url TEXT,
+                    sentiment_score REAL,
+                    confidence REAL,
+                    severe_negative INTEGER DEFAULT 0,
+                    severe_positive INTEGER DEFAULT 0,
+                    event_tag TEXT,
+                    reason_zh TEXT,
+                    model TEXT,
+                    scored_at TEXT
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_ticker_date ON articles(ticker, effective_date)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_unscored ON articles(scored_at)")
+            conn.commit()
+
+    def upsert_raw_articles(self, rows: Iterable[Dict[str, Any]]) -> int:
+        """Insert new raw articles without overwriting existing LLM scores."""
+        payload = []
+        for r in rows:
+            payload.append(
+                (
+                    r["article_id"],
+                    norm_ticker(r["ticker"]),
+                    r["published_utc"],
+                    r["effective_date"],
+                    r.get("source", ""),
+                    r.get("publisher", ""),
+                    r["title"],
+                    r.get("summary", ""),
+                    r.get("url", ""),
+                )
+            )
+        if not payload:
+            return 0
+        with self._lock, self._connect() as conn:
+            cur = conn.executemany(
+                """
+                INSERT OR IGNORE INTO articles
+                    (article_id, ticker, published_utc, effective_date, source, publisher, title, summary, url)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                payload,
+            )
+            conn.commit()
+            return max(cur.rowcount, 0)
+
+    def update_scores(self, scored_rows: Iterable[Dict[str, Any]], model_name: str) -> int:
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = []
+        for r in scored_rows:
+            payload.append(
+                (
+                    float(np.clip(float(r.get("sentiment_score", 0.0)), -1.0, 1.0)),
+                    float(np.clip(float(r.get("confidence", 0.6)), 0.0, 1.0)),
+                    1 if bool(r.get("severe_negative", False)) else 0,
+                    1 if bool(r.get("severe_positive", False)) else 0,
+                    str(r.get("event_tag", "general"))[:64],
+                    str(r.get("reason_zh", ""))[:240],
+                    model_name,
+                    now_str,
+                    r["article_id"],
+                )
+            )
+        if not payload:
+            return 0
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                """
+                UPDATE articles
+                   SET sentiment_score = ?,
+                       confidence = ?,
+                       severe_negative = ?,
+                       severe_positive = ?,
+                       event_tag = ?,
+                       reason_zh = ?,
+                       model = ?,
+                       scored_at = ?
+                 WHERE article_id = ?
+                """,
+                payload,
+            )
+            conn.commit()
+        return len(payload)
+
+    def get_unscored(
+        self,
+        tickers: Optional[Sequence[str]] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["sentiment_score IS NULL"]
+        params: List[Any] = []
+        if tickers:
+            normed = [norm_ticker(t) for t in tickers]
+            placeholders = ",".join("?" for _ in normed)
+            clauses.append(f"ticker IN ({placeholders})")
+            params.extend(normed)
+        if start_date:
+            clauses.append("effective_date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("effective_date <= ?")
+            params.append(end_date)
+        where_sql = " AND ".join(clauses)
+        lim_sql = f" LIMIT {int(limit)}" if limit else ""
+        sql = f"""
+            SELECT article_id, ticker, published_utc, effective_date, publisher, title, summary
+              FROM articles
+             WHERE {where_sql}
+             ORDER BY effective_date DESC
+             {lim_sql}
+        """
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def load_scored_df(
+        self,
+        tickers: Optional[Sequence[str]] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> pd.DataFrame:
+        clauses = ["sentiment_score IS NOT NULL"]
+        params: List[Any] = []
+        if tickers:
+            normed = [norm_ticker(t) for t in tickers]
+            placeholders = ",".join("?" for _ in normed)
+            clauses.append(f"ticker IN ({placeholders})")
+            params.extend(normed)
+        if start_date:
+            clauses.append("effective_date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("effective_date <= ?")
+            params.append(end_date)
+        where_sql = " AND ".join(clauses)
+        sql = f"""
+            SELECT article_id, ticker, published_utc, effective_date, source, publisher,
+                   title, sentiment_score, confidence, severe_negative, severe_positive,
+                   event_tag, reason_zh, model
+              FROM articles
+             WHERE {where_sql}
+             ORDER BY effective_date ASC
+        """
+        with self._connect() as conn:
+            return pd.read_sql_query(sql, conn, params=params)
+
+
+class NewsCollector:
+    """Multi-source financial news collector with deduplication and 16:00 ET alignment."""
+
+    USER_AGENT = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
+
+    def __init__(self, trading_dates: Optional[Sequence[str]] = None, timeout: int = 12):
+        self.trading_dates = list(trading_dates) if trading_dates is not None else None
+        self.timeout = timeout
+        self.fmp_api_key = os.getenv("FMP_API_KEY", "").strip()
+        if self.fmp_api_key == "your_fmp_api_key_here":
+            self.fmp_api_key = ""
+
+    def _make_record(
+        self,
+        ticker: str,
+        title: str,
+        pub_utc: Optional[datetime],
+        source: str,
+        publisher: str = "",
+        summary: str = "",
+        url: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        clean_title = html.unescape(str(title or "")).strip()
+        if not clean_title or pub_utc is None:
+            return None
+        clean_summary = re.sub(r"<[^>]+>", " ", html.unescape(str(summary or ""))).strip()
+        clean_summary = re.sub(r"\s+", " ", clean_summary)[:600]
+        if not publisher and " - " in clean_title:
+            publisher = clean_title.rsplit(" - ", 1)[-1][:64]
+        eff_date = align_to_trading_date(pub_utc, self.trading_dates)
+        return {
+            "article_id": make_article_id(ticker, clean_title, pub_utc),
+            "ticker": norm_ticker(ticker),
+            "published_utc": pub_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "effective_date": eff_date,
+            "source": source,
+            "publisher": publisher[:80],
+            "title": clean_title[:300],
+            "summary": clean_summary,
+            "url": url[:500],
+        }
+
+    def fetch_yahoo_search(self, ticker: str, count: int = 15) -> List[Dict[str, Any]]:
+        ytk = yahoo_ticker(ticker)
+        url = (
+            f"https://query2.finance.yahoo.com/v1/finance/search?"
+            f"q={urllib.parse.quote(ytk)}&quotesCount=1&newsCount={int(count)}"
+        )
+        out: List[Dict[str, Any]] = []
+        try:
+            r = requests.get(url, headers={"User-Agent": self.USER_AGENT}, timeout=self.timeout)
+            if r.status_code != 200:
+                return out
+            for item in r.json().get("news", []) or []:
+                pub_utc = parse_timestamp_utc(item.get("providerPublishTime"))
+                rec = self._make_record(
+                    ticker=ticker,
+                    title=item.get("title", ""),
+                    pub_utc=pub_utc,
+                    source="yahoo_json",
+                    publisher=item.get("publisher", ""),
+                    summary=item.get("summary", ""),
+                    url=item.get("link", ""),
+                )
+                if rec:
+                    out.append(rec)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Yahoo search news failed for %s: %s", ticker, exc)
+        return out
+
+    def fetch_yahoo_rss(self, ticker: str) -> List[Dict[str, Any]]:
+        ytk = yahoo_ticker(ticker)
+        url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={urllib.parse.quote(ytk)}&region=US&lang=en-US"
+        out: List[Dict[str, Any]] = []
+        try:
+            r = requests.get(url, headers={"User-Agent": self.USER_AGENT}, timeout=self.timeout)
+            if r.status_code != 200:
+                return out
+            root = ET.fromstring(r.text)
+            for it in root.findall("./channel/item"):
+                pub_utc = parse_timestamp_utc(it.findtext("pubDate"))
+                rec = self._make_record(
+                    ticker=ticker,
+                    title=it.findtext("title") or "",
+                    pub_utc=pub_utc,
+                    source="yahoo_rss",
+                    summary=it.findtext("description") or "",
+                    url=it.findtext("link") or "",
+                )
+                if rec:
+                    out.append(rec)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Yahoo RSS failed for %s: %s", ticker, exc)
+        return out
+
+    def fetch_google_rss(
+        self,
+        ticker: str,
+        when_days: Optional[int] = None,
+        after_date: Optional[str] = None,
+        before_date: Optional[str] = None,
+        max_items: int = 50,
+    ) -> List[Dict[str, Any]]:
+        ytk = yahoo_ticker(ticker)
+        q_parts = [f'"{ytk}"', "stock"]
+        if when_days is not None:
+            q_parts.append(f"when:{max(1, int(when_days))}d")
+        else:
+            if after_date:
+                q_parts.append(f"after:{after_date}")
+            if before_date:
+                q_parts.append(f"before:{before_date}")
+        q = urllib.parse.quote(" ".join(q_parts))
+        url = f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
+        out: List[Dict[str, Any]] = []
+        try:
+            r = requests.get(url, headers={"User-Agent": self.USER_AGENT}, timeout=self.timeout)
+            if r.status_code != 200:
+                return out
+            root = ET.fromstring(r.text)
+            for it in root.findall("./channel/item")[:max_items]:
+                pub_utc = parse_timestamp_utc(it.findtext("pubDate"))
+                src_el = it.find("source")
+                publisher = src_el.text.strip() if (src_el is not None and src_el.text) else ""
+                rec = self._make_record(
+                    ticker=ticker,
+                    title=it.findtext("title") or "",
+                    pub_utc=pub_utc,
+                    source="google_rss",
+                    publisher=publisher,
+                    summary="",
+                    url=it.findtext("link") or "",
+                )
+                if rec:
+                    out.append(rec)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Google RSS failed for %s: %s", ticker, exc)
+        return out
+
+    def fetch_fmp(self, ticker: str, start_date: str, end_date: str) -> List[Dict[str, Any]]:
+        if not self.fmp_api_key:
+            return []
+        ytk = yahoo_ticker(ticker)
+        url = (
+            f"https://financialmodelingprep.com/stable/news/stock?"
+            f"symbols={urllib.parse.quote(ytk)}&from={start_date}&to={end_date}&apikey={self.fmp_api_key}"
+        )
+        out: List[Dict[str, Any]] = []
+        try:
+            r = requests.get(url, timeout=self.timeout)
+            if r.status_code != 200:
+                return out
+            payload = r.json()
+            items = payload.get("news", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+            for it in items:
+                pub_utc = parse_timestamp_utc(it.get("publishedDate"))
+                rec = self._make_record(
+                    ticker=ticker,
+                    title=it.get("title", ""),
+                    pub_utc=pub_utc,
+                    source="fmp",
+                    publisher=it.get("site") or it.get("publisher") or "",
+                    summary=it.get("text", ""),
+                    url=it.get("url", ""),
+                )
+                if rec:
+                    out.append(rec)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("FMP news failed for %s: %s", ticker, exc)
+        return out
+
+    def fetch_recent_for_ticker(self, ticker: str, lookback_hours: int = 72) -> List[Dict[str, Any]]:
+        """Collect & deduplicate recent live news for pre-trade risk screening."""
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, lookback_hours))
+        days = max(1, int(np.ceil(lookback_hours / 24.0)) + 1)
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        from_str = cutoff.strftime("%Y-%m-%d")
+
+        merged: Dict[str, Dict[str, Any]] = {}
+        sources = (
+            self.fetch_yahoo_search(ticker, count=20)
+            + self.fetch_yahoo_rss(ticker)
+            + self.fetch_google_rss(ticker, when_days=days, max_items=25)
+            + self.fetch_fmp(ticker, from_str, today_str)
+        )
+        for rec in sources:
+            pub_dt = parse_timestamp_utc(rec["published_utc"])
+            if pub_dt is None or pub_dt < cutoff:
+                continue
+            aid = rec["article_id"]
+            # Prefer record with richer summary
+            if aid not in merged or len(rec.get("summary", "")) > len(merged[aid].get("summary", "")):
+                merged[aid] = rec
+        return sorted(merged.values(), key=lambda x: x["published_utc"], reverse=True)
+
+    def fetch_history_for_ticker(
+        self,
+        ticker: str,
+        start_date: str,
+        end_date: str,
+        window_days: int = 60,
+        max_items_per_window: int = 40,
+    ) -> List[Dict[str, Any]]:
+        """Fetch historical news slices across [start_date, end_date] with deduplication."""
+        merged: Dict[str, Dict[str, Any]] = {}
+        # 1) FMP if configured
+        for rec in self.fetch_fmp(ticker, start_date, end_date):
+            merged[rec["article_id"]] = rec
+
+        # 2) Google News RSS sliced by date windows
+        t_cur = pd.Timestamp(start_date)
+        t_end = pd.Timestamp(end_date)
+        step = pd.Timedelta(days=max(7, int(window_days)))
+        while t_cur <= t_end:
+            w_end = min(t_cur + step, t_end + pd.Timedelta(days=1))
+            recs = self.fetch_google_rss(
+                ticker,
+                after_date=t_cur.strftime("%Y-%m-%d"),
+                before_date=w_end.strftime("%Y-%m-%d"),
+                max_items=max_items_per_window,
+            )
+            for rec in recs:
+                if start_date <= rec["effective_date"] <= end_date:
+                    merged.setdefault(rec["article_id"], rec)
+            t_cur = w_end
+
+        # 3) Supplement with Yahoo RSS/Search if end_date covers recent days
+        if (pd.Timestamp.utcnow().tz_localize(None) - t_end).days <= 14:
+            for rec in self.fetch_yahoo_search(ticker, count=20) + self.fetch_yahoo_rss(ticker):
+                if start_date <= rec["effective_date"] <= end_date:
+                    aid = rec["article_id"]
+                    if aid not in merged or len(rec.get("summary", "")) > len(merged[aid].get("summary", "")):
+                        merged[aid] = rec
+
+        return sorted(merged.values(), key=lambda x: x["published_utc"])
+
+
+def _extract_json_payload(text: str) -> Any:
+    """Robustly parse JSON object or array from LLM output."""
+    if not text:
+        return None
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    # Find outermost [...] or {...}
+    for open_ch, close_ch in (("[", "]"), ("{", "}")):
+        i = cleaned.find(open_ch)
+        j = cleaned.rfind(close_ch)
+        if i != -1 and j > i:
+            try:
+                return json.loads(cleaned[i : j + 1])
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+class QwenSentimentClient:
+    """High-throughput OpenAI-compatible LLM client tuned for qwen3.8."""
+
+    BATCH_SYSTEM_PROMPT = (
+        "你是华尔街量化基金的金融新闻情绪与事件打分引擎。请对输入的每条美股新闻独立评估其对对应股票未来1~20个交易日股价的影响，"
+        "严格只输出 JSON 数组（不要输出任何解释或 Markdown 代码块）。\n"
+        "每个元素格式为：\n"
+        '{"idx": 整数序号, "score": -1.0到1.0浮点数(利空为负,中性为0,利好为正), '
+        '"conf": 0.0到1.0置信度, '
+        '"sev_neg": true或false(仅限财务造假/监管调查/破产违约/财报暴雷大幅下调指引/高管突辞/重大诉讼召回等实质重度利空为true), '
+        '"sev_pos": true或false(仅限溢价并购要约/财报远超预期大幅上调指引/重磅审批通过或巨额大单等实质重度利好为true), '
+        '"tag": "earnings|guidance|mna|regulatory|legal|product|analyst|macro|general", '
+        '"reason": "12字以内中文核心原因"}'
+    )
+
+    def __init__(self, cfg: Optional[LLMConfig] = None):
+        self.cfg = cfg or LLMConfig()
+        self._local = threading.local()
+
+    def _session(self) -> requests.Session:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(
+                {
+                    "Authorization": f"Bearer {self.cfg.api_key}",
+                    "Content-Type": "application/json",
+                }
+            )
+            self._local.session = sess
+        return sess
+
+    def chat_completion(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 1200,
+        temperature: float = 0.1,
+    ) -> str:
+        url = f"{self.cfg.base_url.rstrip('/')}/chat/completions"
+        payload: Dict[str, Any] = {
+            "model": self.cfg.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if self.cfg.disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+        last_err: Optional[Exception] = None
+        for attempt in range(self.cfg.max_retries + 1):
+            try:
+                resp = self._session().post(url, json=payload, timeout=self.cfg.timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                msg = data.get("choices", [{}])[0].get("message", {})
+                content = (msg.get("content") or "").strip()
+                if not content and msg.get("reasoning_content"):
+                    content = str(msg["reasoning_content"]).strip()
+                return content
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if attempt < self.cfg.max_retries:
+                    time.sleep(1.2 * (attempt + 1))
+        raise RuntimeError(f"LLM request failed after {self.cfg.max_retries + 1} attempts: {last_err}")
+
+    def _score_one_chunk(self, chunk: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        lines = []
+        for idx, art in enumerate(chunk):
+            summary = (art.get("summary") or "").strip()
+            s_part = f" | 摘要: {summary[:220]}" if summary else ""
+            lines.append(f"[{idx}] 股票:{art['ticker']} | 标题: {art['title']}{s_part}")
+        user_prompt = "请按 JSON 数组返回以下新闻的情绪与重度事件打分：\n" + "\n".join(lines)
+
+        raw = self.chat_completion(
+            system_prompt=self.BATCH_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            max_tokens=max(400, 110 * len(chunk)),
+            temperature=0.1,
+        )
+        parsed = _extract_json_payload(raw)
+        if isinstance(parsed, dict):
+            parsed = parsed.get("items") or parsed.get("results") or [parsed]
+        if not isinstance(parsed, list):
+            raise ValueError(f"Unexpected LLM JSON output: {raw[:240]}")
+
+        by_idx: Dict[int, Dict[str, Any]] = {}
+        for pos, item in enumerate(parsed):
+            if not isinstance(item, dict):
+                continue
+            i = item.get("idx", pos)
+            try:
+                i = int(i)
+            except (TypeError, ValueError):
+                i = pos
+            by_idx[i] = item
+
+        results: List[Dict[str, Any]] = []
+        for idx, art in enumerate(chunk):
+            it = by_idx.get(idx, {})
+            score = float(it.get("score", it.get("sentiment_score", 0.0)) or 0.0)
+            conf = float(it.get("conf", it.get("confidence", 0.6)) or 0.6)
+            sev_neg = bool(it.get("sev_neg", it.get("severe_negative", False)))
+            sev_pos = bool(it.get("sev_pos", it.get("severe_positive", False)))
+            results.append(
+                {
+                    "article_id": art["article_id"],
+                    "sentiment_score": float(np.clip(score, -1.0, 1.0)),
+                    "confidence": float(np.clip(conf, 0.0, 1.0)),
+                    "severe_negative": sev_neg,
+                    "severe_positive": sev_pos,
+                    "event_tag": str(it.get("tag", "general")),
+                    "reason_zh": str(it.get("reason", "")),
+                }
+            )
+        return results
+
+    def score_cached_unscored(
+        self,
+        cache: NewsSentimentCache,
+        tickers: Optional[Sequence[str]] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> int:
+        """Batch-score all unscored articles in SQLite cache concurrently and persist immediately."""
+        unscored = cache.get_unscored(tickers=tickers, start_date=start_date, end_date=end_date, limit=limit)
+        if not unscored:
+            return 0
+
+        bs = max(1, int(self.cfg.batch_size))
+        chunks = [unscored[i : i + bs] for i in range(0, len(unscored), bs)]
+        total_scored = 0
+        t0 = time.time()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, self.cfg.max_workers)) as pool:
+            futs = {pool.submit(self._score_one_chunk, ch): ch for ch in chunks}
+            for done_idx, fut in enumerate(concurrent.futures.as_completed(futs), 1):
+                ch = futs[fut]
+                try:
+                    scored = fut.result()
+                    total_scored += cache.update_scores(scored, self.cfg.model)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Chunk scoring failed (%d articles), retrying individually: %s", len(ch), exc)
+                    for single in ch:
+                        try:
+                            scored_1 = self._score_one_chunk([single])
+                            total_scored += cache.update_scores(scored_1, self.cfg.model)
+                        except Exception as exc2:  # noqa: BLE001
+                            logger.error("Single article score failed (%s): %s", single.get("title", "")[:60], exc2)
+                if done_idx % 5 == 0 or done_idx == len(chunks):
+                    elapsed = max(time.time() - t0, 1e-3)
+                    print(
+                        f"[qwen3.8] scored {total_scored}/{len(unscored)} articles "
+                        f"({done_idx}/{len(chunks)} batches, {total_scored / elapsed:.1f} art/s)",
+                        flush=True,
+                    )
+        return total_scored

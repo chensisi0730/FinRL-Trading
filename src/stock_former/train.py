@@ -34,9 +34,13 @@ class GPUMonitor:
                "--format=csv,noheader,nounits"]
         while not self._stop.is_set():
             try:
-                out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout.strip().splitlines()[0]
-                u, m, p = (float(v) for v in out.split(","))
-                self.samples.append((u, m, p))
+                lines = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout.strip().splitlines()
+                vals = [[float(v) for v in ln.split(",")] for ln in lines if ln.strip()]
+                if vals:  # 多卡时：利用率取均值、显存与功耗取总和
+                    u = sum(v[0] for v in vals) / len(vals)
+                    m = sum(v[1] for v in vals)
+                    p = sum(v[2] for v in vals)
+                    self.samples.append((u, m, p))
             except Exception:  # noqa: BLE001
                 pass
             self._stop.wait(self.interval)
@@ -110,12 +114,36 @@ def _build_model(cfg: SFConfig, gp: GPUPanel) -> StockFormer:
                        cfg.x_layers, cfg.heads, cfg.dropout).to(gp.device)
 
 
+_DP_NOTICE_SHOWN = False
+
+
+def _maybe_parallel(model, cfg: SFConfig):
+    """数据并行（``nn.DataParallel``，跨卡切分同一批样本）。
+
+    只在 profile 要求（``cfg.data_parallel``）且真的看到 ≥2 张卡时才包装；单卡时原样返回，
+    避免空包装带来的额外 Python 开销。注意 DataParallel 每次前向都会把参数广播到各卡，
+    因此与 ``torch.compile`` 不同时开启（见 ``train_one``）。
+    """
+    global _DP_NOTICE_SHOWN
+    if isinstance(model, torch.nn.DataParallel):
+        return model
+    n_gpu = torch.cuda.device_count()
+    if not getattr(cfg, "data_parallel", False) or n_gpu <= 1:
+        return model
+    if not _DP_NOTICE_SHOWN:
+        print(f"[dp] nn.DataParallel over {n_gpu} GPUs: batch_dates={cfg.batch_dates} "
+              f"-> ~{max(1, cfg.batch_dates // n_gpu)}/GPU (torch.compile disabled while DP is on)", flush=True)
+        _DP_NOTICE_SHOWN = True
+    return torch.nn.DataParallel(model)
+
+
 @torch.no_grad()
 def predict(models: List[StockFormer], gp: GPUPanel, idx: np.ndarray, cfg: SFConfig,
             batch: int = 128) -> np.ndarray:
     """Ensemble score [len(idx), N]; per-model scores z-scored cross-sectionally, NaN if ineligible."""
     out = np.full((len(idx), gp.N), np.nan, dtype=np.float32)
-    for mdl in models:
+    mdls = [_maybe_parallel(mdl, cfg) for mdl in models]
+    for mdl in mdls:
         mdl.eval()
     acc = torch.zeros(len(idx), gp.N, device=gp.device)
     tt = torch.as_tensor(idx, device=gp.device, dtype=torch.long)
@@ -125,7 +153,7 @@ def predict(models: List[StockFormer], gp: GPUPanel, idx: np.ndarray, cfg: SFCon
         m = gp.elig[t]
         mk = gp.market[t]
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gp.device.type == "cuda"):
-            for mdl in models:
+            for mdl in mdls:
                 s, _ = mdl(x, m, mk)
                 s = s.float().masked_fill(~m, float("nan"))
                 mu = torch.nanmean(s, dim=1, keepdim=True)
@@ -152,7 +180,9 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
               seed: int, log_prefix: str = "") -> Tuple[StockFormer, float, Dict[str, float]]:
     set_seed(seed)
     model = _build_model(cfg, gp)
-    fwd = torch.compile(model) if cfg.compile else model
+    fwd = _maybe_parallel(model, cfg)
+    if cfg.compile and not isinstance(fwd, torch.nn.DataParallel):
+        fwd = torch.compile(fwd)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay,
                             betas=(0.9, 0.95), fused=gp.device.type == "cuda")
     B = cfg.batch_dates
@@ -249,9 +279,29 @@ def backtest_scores(scores: np.ndarray, ret_next: np.ndarray, eligible: np.ndarr
                 if j not in chosen:
                     chosen.append(j)
             expo = 1.0 if gate is None else float(gate[i])
+            s_ratio = min(max(0.0, float(getattr(cfg, "short_ratio", 0.0))), 0.30)
             tgt = np.zeros(N)
             if chosen and expo > 0:
-                tgt[chosen] = expo / len(chosen)
+                long_expo = expo * (1.0 - s_ratio) if s_ratio > 0 else expo
+                tgt[chosen] = long_expo / len(chosen)
+                if s_ratio > 0 and n_ok > len(chosen):
+                    sk = min(max(1, int(getattr(cfg, "short_k", 10))), n_ok - len(chosen))
+                    # Rank from worst to best for short basket with symmetric hold buffer
+                    rev_order = [j for j in order[:n_ok][::-1] if j not in chosen]
+                    rev_rank = {j: r_idx for r_idx, j in enumerate(rev_order)}
+                    held_short = np.where(w < 0)[0]
+                    keep_short = sorted(
+                        [j for j in held_short if j in rev_rank and rev_rank[j] < sk * cfg.hold_buffer],
+                        key=lambda j: rev_rank[j],
+                    )[:sk]
+                    short_chosen = list(keep_short)
+                    for j in rev_order:
+                        if len(short_chosen) >= sk:
+                            break
+                        if j not in short_chosen:
+                            short_chosen.append(j)
+                    if short_chosen:
+                        tgt[short_chosen] = -(expo * s_ratio) / len(short_chosen)
             turn[i] = np.abs(tgt - w).sum()
             w = tgt
         W[i] = w
@@ -401,13 +451,14 @@ def rebacktest_saved(cfg: SFConfig, panel: Dict[str, np.ndarray], scores_path: O
         "EW eligible universe": ew,
         "SPY": pd.Series(np.nan_to_num(spy_r), index=idx_dates),
     }
-    tag = " + TrendGate" if cfg.trend_gate else ""
+    s_tag = f" + L/S({1 - cfg.short_ratio:.0%}/{cfg.short_ratio:.0%})" if getattr(cfg, "short_ratio", 0.0) > 0 else ""
+    tag = (" + TrendGate" if cfg.trend_gate else "") + s_tag
     title = f"StockFormer Top{cfg.top_k}{tag} (OOS, net {cfg.cost_bps:.0f}bps)"
     out = Path(cfg.out_dir)
     table = report(sf_net, bench, cfg.out_dir, 0.0, None, title=title)
     table.loc[0, "AvgTurnover"] = float(sf_turn.mean())
     table.loc[1, "AvgTurnover"] = float(mom_turn.mean())
-    suffix = "_gated" if cfg.trend_gate else "_re"
+    suffix = ("_ls" if getattr(cfg, "short_ratio", 0.0) > 0 else "") + ("_gated" if cfg.trend_gate else "_re")
     table.to_csv(out / f"oos_metrics{suffix}.csv", index=False)
     return table
 
@@ -471,10 +522,24 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
     _, _, W = _rebalance_from(s, elig, w_prev, cfg, gate)
     w = W[0]
     weights = {tickers[j].replace(".", "-") if "." in tickers[j] else tickers[j]: round(float(w[j]), 6)
-               for j in np.argsort(-w) if w[j] > 0}
-    sig = {"date": str(panel["dates"][t]), "weights": weights, "cash": round(1 - float(w.sum()), 6),
-           "model": "stock_former_v1", "top_k": cfg.top_k,
-           "scores_top": {tickers[j]: round(float(s[j]), 3) for j in np.argsort(-np.nan_to_num(s, nan=-9))[:40]}}
+               for j in np.argsort(-np.abs(w)) if abs(w[j]) > 1e-6}
+    valid_order = [j for j in np.argsort(np.where(elig & np.isfinite(s), s, np.inf)) if elig[j] and np.isfinite(s[j])]
+    scores_bottom = {
+        tickers[j].replace(".", "-") if "." in tickers[j] else tickers[j]: round(float(s[j]), 3)
+        for j in valid_order[:30]
+    }
+    long_exp = round(float(w[w > 0].sum()), 6)
+    short_exp = round(float(np.abs(w[w < 0]).sum()), 6)
+    sig = {"date": str(panel["dates"][t]), "weights": weights,
+           "long_exposure": long_exp, "short_exposure": short_exp,
+           "cash": round(max(0.0, 1.0 - (long_exp + short_exp)), 6),
+           "model": "stock_former_v1", "sentiment_mode": cfg.effective_sentiment_mode(),
+           "profile": getattr(cfg, "profile", "auto"), "d_model": int(cfg.d_model),
+           "ensemble": int(cfg.ensemble),
+           "n_features": int(panel["feats"].shape[2]), "n_market": int(panel["market"].shape[1]),
+           "top_k": cfg.top_k,
+           "scores_top": {tickers[j]: round(float(s[j]), 3) for j in np.argsort(-np.nan_to_num(s, nan=-9))[:40]},
+           "scores_bottom": scores_bottom}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(sig, indent=2, ensure_ascii=False))
     print(f"Latest signal {sig['date']} -> {path}")
@@ -503,7 +568,14 @@ def _rebalance_from(s, elig, w0, cfg, gate):
         if j not in chosen:
             chosen.append(j)
     expo = 1.0 if gate is None else float(gate[0])
+    s_ratio = min(max(0.0, float(getattr(cfg, "short_ratio", 0.0))), 0.30)
     w = np.zeros(N)
     if chosen and expo > 0:
-        w[chosen] = expo / len(chosen)
+        long_expo = expo * (1.0 - s_ratio) if s_ratio > 0 else expo
+        w[chosen] = long_expo / len(chosen)
+        if s_ratio > 0 and n_ok > len(chosen):
+            sk = min(max(1, int(getattr(cfg, "short_k", 10))), n_ok - len(chosen))
+            short_chosen = [j for j in order[:n_ok][::-1] if j not in chosen][:sk]
+            if short_chosen:
+                w[short_chosen] = -(expo * s_ratio) / len(short_chosen)
     return None, None, w[None, :]

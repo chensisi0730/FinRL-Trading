@@ -150,3 +150,119 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
 2. **独立资金预算控制**：默认仅按 `--budget`（如 `\$100,000`）计算策略目标股数，不会动用整个账户全部购买力满仓加杠杆。
 3. **防重复下单与旧单清理**：同一周期（`daily` / `weekly` / `hourly`）仅触发一次调仓，且每次下单前会自动精准清理策略池内的残留未成交旧挂单。
 4. **微调摩擦过滤**：对于仍在目标持仓池内、且仓位偏差金额小于 `--min-trade-value`（默认 `\$300`）的股票，自动跳过微调，减少无谓碎股交易手续费与滑点。
+
+---
+
+## 五、StockFormer 情绪因子开关（`--sentiment`，情绪模式）使用方法
+
+StockFormer（本项目横截面选股变换器神经网络）内置一个**情绪因子消融开关（ablation switch，即"逐项增删特征、对比看效果"的对照实验开关）**：`--sentiment`。
+
+**这个开关不只是推理时用**：`prepare`（构建面板）、`walkforward`（滚动样本外训练与回测）、`train`（训练最终模型）、`all`（全流程）、`signal`（推理出最新选股信号）**全都会读取它**，但训练/回测阶段与推理阶段的注意事项并不相同。
+
+> 实现原理：面板缓存 `data/stock_former/panel.npz` 只构建一次，开关在**读入面板之后于内存中筛选/拼接特征列**（`src/stock_former/data.py` 的 `apply_sentiment_switch`）。因此在四种模式之间来回切换**不需要重建面板**，可秒级对比。
+
+### 1. 四档情绪模式与输入维度对照
+
+| 模式 | 股票时序特征 `F` | 市场特征 `M` | 新增内容 |
+| :--- | :---: | :---: | :--- |
+| `off`（关闭） | 20 | 6 | **纯量价基线（baseline，基准模型）** |
+| `dsa`（DSA 情绪） | 24 | 9 | +4 只个股量价情绪因子 +3 大盘"红绿灯"因子（Market Light，市场温度计） |
+| `news`（新闻情绪） | 25 | 6 | +5 只 LLM（大语言模型）新闻情绪因子 |
+| `all`（全量） | 29 | 9 | +5 新闻情绪 +4 DSA 个股情绪 +3 大盘情绪 |
+
+- `dsa` 的 4 只个股因子：`dsa_bias_ma5`（5 日均线乖离率，防追高）、`dsa_ma_alignment`（均线多空排列）、`dsa_vol_sentiment`（量价情绪）、`dsa_profit_chip60`（60 日获利盘占比，筹码结构）。
+- `dsa`/`all` 的 3 只大盘因子：`dsa_mkt_light`（大盘红绿灯评分）、`dsa_mkt_breadth`（涨跌家数宽度）、`dsa_mkt_extreme`（涨跌极端度）。
+- `news` 的 5 只新闻因子：`news_sent_ema5`（新闻情绪 5 日指数均线）、`news_sent_mom`（新闻情绪动量）、`news_vol_z`（新闻热度 Z 分数，标准化热度）、`news_tail_neg5`（尾部负面情绪）、`news_coverage20`（20 日新闻覆盖度）。
+
+### 2. 做消融对比（训练 + 回测阶段）
+
+此阶段的目的是**训练并验证不同特征组合的效果**。`--sentiment` 决定喂给神经网络的输入维度，**务必配合不同的 `--out-dir`（输出目录）隔离产物**，否则后跑的模式会覆盖先跑的模型与绩效表：
+
+```bash
+PY=/home/css/miniconda3/bin/python3   # 本机路径；macOS 上请改成 /Users/css/miniconda3/bin/python3
+
+# ① 纯量价基线（20+6）
+$PY scripts/run_stockformer.py walkforward --sentiment off  --out-dir src/strategies/output/stock_former
+
+# ② DSA 情绪增强（24+9）
+$PY scripts/run_stockformer.py walkforward --sentiment dsa  --out-dir src/strategies/output/stock_former_dsa
+
+# ③ 新闻情绪增强（25+6）
+$PY scripts/run_stockformer.py walkforward --sentiment news --out-dir src/strategies/output/stock_former_news
+
+# ④ 全量情绪（29+9）
+$PY scripts/run_stockformer.py walkforward --sentiment all  --out-dir src/strategies/output/stock_former_all
+```
+
+训练最终集成模型（或直接用 `all` 一次跑完"滚动回测 + 最终集成 + 最新信号"）：
+
+```bash
+# 只训练最终 3 种子集成模型（训练结束会自动顺带输出一份最新信号）
+$PY scripts/run_stockformer.py train --sentiment dsa --compile --out-dir src/strategies/output/stock_former_dsa
+
+# 全流程（推荐：滚动样本外回测 + 最终集成训练 + 最新信号）
+$PY scripts/run_stockformer.py all --sentiment dsa --compile --out-dir src/strategies/output/stock_former_dsa
+```
+
+查看本次实际生效的维度（关键自检点，日志第一行会打印）：
+
+```
+Panel: D=... N=499 F=24 M=9 sentiment=dsa avg_elig=...
+```
+
+- `F=20 M=6` 对应 `off`；`F=24 M=9` 对应 `dsa`；`F=25 M=6` 对应 `news`；`F=29 M=9` 对应 `all`。
+- **如果传了 `--sentiment dsa` 但日志仍显示 `F=20 M=6`**，说明情绪特征文件缺失，见下方第 4 小节。
+
+### 3. 做模型推理（`signal`，生成最新选股信号）
+
+推理同样支持 `--sentiment`，**但要求输入维度 ≥ 模型训练时的维度**。最稳妥的做法是**训练与推理完全一致**：
+
+```bash
+# 推理纯量价基线模型（默认目录 src/strategies/output/stock_former，需要 F=20, M=6）
+$PY scripts/run_stockformer.py signal --sentiment off
+
+# 推理情绪增强模型（src/strategies/output/stock_former_dsa，需要 F=24, M=9）
+$PY scripts/run_stockformer.py signal --sentiment dsa --out-dir src/strategies/output/stock_former_dsa
+
+# 新闻情绪模型（需要 F=25, M=6）
+$PY scripts/run_stockformer.py signal --sentiment news --out-dir src/strategies/output/stock_former_news
+
+# 全量情绪模型（需要 F=29, M=9）
+$PY scripts/run_stockformer.py signal --sentiment all --out-dir src/strategies/output/stock_former_all
+```
+
+**向下兼容（backward compatible）规则**（见 `src/stock_former/model.py` 的 `forward`）：
+
+- `if x.shape[-1] > self.n_features: x = x[..., :self.n_features]` —— 特征比模型多时**自动截断多余列**。所以 20 维基线模型遇到 `--sentiment dsa` 也能跑（多出来的 4+3 维被裁掉，结果与 `off` 等价）。
+- 反过来不成立：用 `--sentiment off`（只有 20 维）去推理 24 维的情绪模型，会因缺少 4 维特征在 `embed`（`nn.Linear` 输入层）形状不匹配处**直接报错**。
+- 一句话铁律：**推理维度 ≥ 训练维度；宁可多传，不可少传；对齐一致最安全。**
+
+### 4. 前置依赖：`news`/`all` 模式需要新闻特征文件
+
+`dsa` / `news` / `all` 模式依赖 `data/stock_former/news_features.npz`，由 `scripts/build_news_sentiment_features.py` 生成：
+
+```bash
+# 采集并打分最近 30 天新闻（针对最新候选池），会调用本地 qwen3.8 模型
+$PY scripts/build_news_sentiment_features.py --from-weights --days 30
+
+# 复用本地 SQLite 缓存离线重建 GPU 特征张量（不发网络请求、不重复打分）
+$PY scripts/build_news_sentiment_features.py --skip-fetch --skip-score
+```
+
+**注意**：该文件缺失时程序**不会报错退出**，只会打印 `warning: ... news_features.npz not found ...` 并"只用已有通道"，此时 `dsa` 实际退化成 `20+6`、`all` 退化成 `20+6`，但日志里的 `sentiment=` 仍显示 `dsa`/`all`——**等于白做消融实验，务必用 `F`/`M` 数值核对**。
+
+### 5. 其他等价写法与优先级
+
+| 参数 / 环境变量 | 作用 |
+| :--- | :--- |
+| `--sentiment off\|dsa\|news\|all` | 推荐写法，一次性指定模式 |
+| `--with-sentiment` | 开启情绪因子，模式取 `.env` 里的 `SF_SENTIMENT_MODE`（默认 `dsa`） |
+| `--no-sentiment` | 强制关闭，等价 `--sentiment off` |
+| `--with-news` | 等价 `--sentiment all` |
+| `SF_USE_SENTIMENT_FACTORS` / `SF_SENTIMENT_MODE`（`.env`） | 全局默认开关；**命令行参数优先级更高**，会覆盖 `.env` |
+
+### 6. 一句话总结
+
+- **比效果（训练 + 回测）**：`walkforward --sentiment <模式> --out-dir <不同输出目录>`
+- **出信号（推理）**：`signal --sentiment <与该模型训练时一致的模式> --out-dir <对应模型目录>`
+- **结果核对**：看日志首行 `F=`/`M=` 数值，以及 `data/stock_former/weights_latest.json` 里的 `sentiment_mode` / `n_features` / `n_market` 字段（该文件每次推理都会**覆盖写入**，只反映最近一次运行；各模式的模型与绩效表则分别保存在各自的 `--out-dir` 下）。

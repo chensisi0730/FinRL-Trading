@@ -51,6 +51,8 @@ class StockFormer(nn.Module):
                  dropout: float = 0.15):
         super().__init__()
         assert lookback % patch == 0
+        self.n_features = n_features
+        self.n_market = n_market
         self.patch = patch
         self.n_tok = lookback // patch
         self.embed = nn.Linear(n_features * patch, d_model)
@@ -64,6 +66,10 @@ class StockFormer(nn.Module):
         self.head = nn.Linear(d_model, 2)  # [main score, aux score]
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor, mkt: torch.Tensor):
+        if x.shape[-1] > self.n_features:
+            x = x[..., :self.n_features]
+        if mkt.shape[-1] > self.n_market:
+            mkt = mkt[..., :self.n_market]
         B, L, N, Fe = x.shape
         # [B, L, N, F] -> [B*N, n_tok, patch*F]
         h = x.permute(0, 2, 1, 3).reshape(B * N, self.n_tok, self.patch * Fe)

@@ -88,4 +88,18 @@ $PY scripts/run_stockformer.py execute --dry-run --budget 100000 --ib-port 4002
 - **硬件吃满实测**：面板常驻显存 + `batch_dates=64`（单步 ~54 万 Token）+ bf16 + Flash SDPA + `torch.compile`，稳态吞吐 **3.55M tok/s**，GPU 利用率 **100%**，功耗均值 **533 W**（峰值 **564 W**），总显存峰值 **30.8 GiB / 32 GiB**。
 - **样本外 2015–2026（扣 10bps 成本，当日标普 500 历史成分过滤）**：Top-25 年化 **21.46%**（Sharpe **0.94**），Top-15 年化 **25.45%**（Sharpe **1.05**），显著跑赢同规则 12-1 动量（15.62%）、同池等权（16.06%）与 SPY（13.17%）；详见 `src/stock_former/README.md`。
 
-回复要符合中国人的风俗习惯, 对英文的词汇需要备注中文释义, 最后回复"antigravity!!!"
+
+
+
+本地有IB帐号 . 没有Alpaca账户 .
+
+  API Provider:    OpenAI Compatible
+   Base URL (WAN):  https://cline.ssdsadasfdasf.xyz/v1
+   API Key:         sk-56fb1e6cb2b743248091517b76f1ffee
+   Model ID:        qwen3.8 
+   以上模型配置用来跑本地模型.
+
+本地有5090 32G , PRO5000 72G, 4卡H100 80G的三个电脑, 
+目前可以训练和微调的策略模型是StockFormer（本项目横截面选股变换器神经网络）,探索使用强化学习的模型来训练.每次需要检查是否需要写入readme_zh.md , 
+代码要规范,功能模块之间耦合要低,
+可以做多和做空,做空比例控制在3成, 回复要符合中国人的风俗习惯, 对英文的词汇需要备注中文释义, 最后回复"antigravity!!!"

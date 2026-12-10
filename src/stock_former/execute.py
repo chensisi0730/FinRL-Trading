@@ -9,8 +9,8 @@ from typing import Dict
 from .config import SFConfig
 
 
-def load_signal(cfg: SFConfig) -> Dict:
-    path = Path(cfg.data_dir) / "weights_latest.json"
+def load_signal(cfg: SFConfig, signal_file: str = "weights_latest.json") -> Dict:
+    path = Path(cfg.data_dir) / signal_file
     if not path.exists():
         raise FileNotFoundError(f"{path} not found — run `signal` or `train` first")
     return json.loads(path.read_text())
@@ -24,11 +24,35 @@ def execute(
     allow_live: bool = False,
     order_type: str = "limit",
     client_id: int = 26,
+    pretrade_veto: bool = False,
+    allow_short: bool = False,
+    short_ratio: float = 0.0,
+    lookback_hours: int = 72,
 ) -> Dict:
     from ..trading.ib_manager import IBAccount, IBManager
+    from .pretrade_veto import MAX_SHORT_RATIO, PreTradeRiskFilter, enforce_short_cap
 
-    signal = load_signal(cfg)
-    weights = {k: float(v) for k, v in signal["weights"].items() if float(v) > 0}
+    if pretrade_veto:
+        screener = PreTradeRiskFilter(data_dir=cfg.data_dir, lookback_hours=lookback_hours)
+        signal, _ = screener.run_and_save(
+            allow_short=bool(allow_short or short_ratio > 0),
+            short_ratio=short_ratio,
+            short_k=cfg.short_k,
+        )
+    else:
+        vetoed_path = Path(cfg.data_dir) / "weights_vetoed_latest.json"
+        signal = load_signal(cfg, "weights_vetoed_latest.json" if (allow_short and vetoed_path.exists()) else "weights_latest.json")
+
+    if allow_short or short_ratio > 0:
+        cap = min(max(float(short_ratio), MAX_SHORT_RATIO if allow_short and short_ratio == 0 else 0.0), MAX_SHORT_RATIO)
+        weights = enforce_short_cap(signal["weights"], max_short_ratio=cap)
+    else:
+        weights = {k: float(v) for k, v in signal["weights"].items() if float(v) > 0}
+
+    short_sum = sum(abs(v) for v in weights.values() if v < 0)
+    if short_sum > MAX_SHORT_RATIO + 1e-4:
+        raise SystemExit(f"Safety abort: short exposure {short_sum:.1%} exceeds 30% hard cap!")
+
     if not weights:
         print(f"Signal {signal['date']} is 100% cash (risk-off) — no orders to place.")
         return {"orders_plan": {"sell": [], "buy": []}, "orders_submitted": 0, "orders": []}

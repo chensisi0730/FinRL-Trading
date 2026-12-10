@@ -13,6 +13,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -28,6 +29,9 @@ import torch  # noqa: E402
 
 from src.stock_former import SFConfig  # noqa: E402
 from src.stock_former import data as data_mod  # noqa: E402
+from src.stock_former.profiles import (  # noqa: E402
+    PROFILES, active_profile, apply_profile, detect_profile, profile_table,
+)
 
 
 def configure_cuda() -> None:
@@ -50,6 +54,22 @@ def require_gpu(cfg: SFConfig) -> None:
 
 def build_cfg(args) -> SFConfig:
     cfg = SFConfig()
+    sf_env = None
+    try:
+        from src.config.settings import get_config
+        sf_env = getattr(get_config(), "stock_former", None)
+        if sf_env is not None:
+            cfg.use_sentiment_factors = bool(sf_env.use_sentiment_factors)
+            cfg.sentiment_mode = str(sf_env.sentiment_mode)
+    except Exception:  # noqa: BLE001
+        pass
+    # 硬件档位（profile）：命令行 --profile > .env 的 SF_PROFILE > 自动探测
+    prof_name = args.profile or str(getattr(sf_env, "profile", "") or "auto")
+    if prof_name == "auto" and args.device != "cuda":
+        prof_name = "cpu" if args.device == "cpu" else "small"
+    apply_profile(cfg, prof_name, device=args.device)
+    if args.no_data_parallel:
+        cfg.data_parallel = False
     if args.batch_dates:
         cfg.batch_dates = args.batch_dates
     if args.epochs:
@@ -84,14 +104,34 @@ def build_cfg(args) -> SFConfig:
         cfg.trend_gate = True
     if args.gate_exposure is not None:
         cfg.gate_exposure = args.gate_exposure
+    if args.with_news:
+        cfg.use_news_features = True
+        cfg.use_sentiment_factors = True
+        cfg.sentiment_mode = "all"
+    if args.with_sentiment:
+        cfg.use_sentiment_factors = True
+    if args.no_sentiment:
+        cfg.use_sentiment_factors = False
+        cfg.sentiment_mode = "off"
+    if args.sentiment is not None:
+        cfg.sentiment_mode = args.sentiment
+        cfg.use_sentiment_factors = args.sentiment != "off"
+    if args.short_ratio is not None:
+        cfg.short_ratio = min(max(0.0, args.short_ratio), 0.30)
+    if args.short_k:
+        cfg.short_k = args.short_k
     if args.years:
         cfg.test_years = [int(y) for y in args.years.split(",")]
     if args.out_dir:
         cfg.out_dir = args.out_dir
     if args.data_dir:
         cfg.data_dir = args.data_dir
-    cfg.device = args.device
-    cfg.compile = bool(args.compile)
+    if args.compile:
+        cfg.compile = True
+    if args.no_compile:
+        cfg.compile = False
+    if args.no_data_parallel:
+        cfg.data_parallel = False
     if args.quick:
         cfg.epochs = min(cfg.epochs, 2)
         cfg.ensemble = 1
@@ -165,7 +205,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="StockFormer GPU cross-sectional stock selector")
     ap.add_argument(
         "command",
+        nargs="?",
         choices=["prepare", "walkforward", "train", "signal", "rebacktest", "tune", "execute", "all"],
+        help="pipeline stage (omit only with --list-profiles)",
     )
     ap.add_argument("--rebuild", action="store_true", help="force rebuild panel.npz")
     ap.add_argument("--batch-dates", type=int)
@@ -183,13 +225,33 @@ def main() -> None:
     ap.add_argument("--rebalance-days", type=int)
     ap.add_argument("--cost-bps", type=float)
     ap.add_argument("--no-membership", action="store_true", help="disable S&P 500 historical membership filter")
+    ap.add_argument(
+        "--sentiment",
+        choices=["off", "dsa", "news", "all"],
+        help="sentiment factor ablation switch: off (20+6 baseline) | dsa (F+4,M+3) | news (F+5) | all (F+9,M+3)",
+    )
+    ap.add_argument(
+        "--profile",
+        choices=list(PROFILES.keys()) + ["auto"],
+        default=None,
+        help="hardware scaling preset: 5090 (32G) | pro5000 (72G) | h100 (4x80G, data parallel) | small | cpu | auto (detect)",
+    )
+    ap.add_argument("--list-profiles", action="store_true", help="print hardware profiles and exit")
+    ap.add_argument("--dry-config", action="store_true", help="print the resolved config (profile+overrides) and exit")
+    ap.add_argument("--no-data-parallel", action="store_true", help="disable multi-GPU DataParallel even if the profile enables it")
+    ap.add_argument("--with-sentiment", action="store_true", help="enable sentiment factors (uses SF_SENTIMENT_MODE or dsa)")
+    ap.add_argument("--no-sentiment", action="store_true", help="disable sentiment factors (20+6 baseline)")
+    ap.add_argument("--with-news", action="store_true", help="alias for --sentiment all")
     ap.add_argument("--trend-gate", action="store_true", help="scale equity exposure when SPY < MA200")
     ap.add_argument("--gate-exposure", type=float, help="exposure when trend gate is off (default 0.0)")
+    ap.add_argument("--short-ratio", type=float, help="optional short exposure ratio (hard-capped at 0.30)")
+    ap.add_argument("--short-k", type=int, help="number of short positions when short-ratio > 0")
     ap.add_argument("--years", help="comma-separated OOS test years")
     ap.add_argument("--out-dir", help="override output directory")
     ap.add_argument("--data-dir", help="override data directory")
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--compile", action="store_true", help="torch.compile the model")
+    ap.add_argument("--compile", action="store_true", help="force torch.compile on (profiles already decide a default)")
+    ap.add_argument("--no-compile", action="store_true", help="force torch.compile off")
     ap.add_argument("--quick", action="store_true", help="smoke-test run (2 folds, 2 epochs, 1 seed)")
     # IBKR execution
     ap.add_argument("--ib-port", type=int, default=4002)
@@ -198,9 +260,29 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true", default=True)
     ap.add_argument("--execute", action="store_true", help="submit real IB orders")
     ap.add_argument("--allow-live", action="store_true", help="allow non-paper IB port")
+    ap.add_argument("--pretrade-veto", action="store_true", help="run qwen3.8 live news landmine veto before IB execution")
+    ap.add_argument("--allow-short", action="store_true", help="allow short positions (capped at 30%%)")
+    ap.add_argument("--lookback-hours", type=int, default=72, help="news lookback hours for --pretrade-veto")
     args = ap.parse_args()
 
+    if args.list_profiles:
+        print(profile_table())
+        print(f"\n本机自动探测结果（detected）: {detect_profile()}")
+        return
+
+    if not args.command:
+        ap.error("the following arguments are required: command")
+
     cfg = build_cfg(args)
+
+    if args.dry_config:
+        keep = ["profile", "device", "d_model", "t_layers", "x_layers", "heads", "batch_dates",
+                "epochs", "ensemble", "compile", "data_parallel", "lookback", "horizon", "lr",
+                "top_k", "short_ratio", "short_k", "sentiment_mode", "use_sentiment_factors",
+                "out_dir", "test_years"]
+        print(json.dumps({k: getattr(cfg, k) for k in keep}, indent=2, ensure_ascii=False))
+        print(f"resolved sentiment: {cfg.effective_sentiment_mode()}")
+        return
 
     if args.command == "prepare":
         data_mod.build_panel(cfg)
@@ -215,15 +297,26 @@ def main() -> None:
             dry_run=not args.execute,
             allow_live=args.allow_live,
             order_type=args.order_type,
+            pretrade_veto=args.pretrade_veto,
+            allow_short=bool(args.allow_short or (args.short_ratio and args.short_ratio > 0)),
+            short_ratio=args.short_ratio or 0.0,
+            lookback_hours=args.lookback_hours,
         )
         return
 
     require_gpu(cfg)
+    prof = active_profile(cfg)
+    print(
+        f"Profile: {prof.name} ({prof.label}) d_model={cfg.d_model} layers={cfg.t_layers}/{cfg.x_layers} "
+        f"heads={cfg.heads} batch_dates={cfg.batch_dates} epochs={cfg.epochs} ensemble={cfg.ensemble} "
+        f"compile={cfg.compile} data_parallel={cfg.data_parallel}",
+        flush=True,
+    )
     panel = data_mod.load_panel(cfg, rebuild=args.rebuild)
     print(
         f"Panel: D={len(panel['dates'])} ({panel['dates'][0]}..{panel['dates'][-1]}) "
-        f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} "
-        f"avg_elig={panel['eligible'].sum(1).mean():.0f}",
+        f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} M={panel['market'].shape[1]} "
+        f"sentiment={cfg.effective_sentiment_mode()} avg_elig={panel['eligible'].sum(1).mean():.0f}",
         flush=True,
     )
 

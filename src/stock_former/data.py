@@ -192,7 +192,131 @@ def build_panel(cfg: SFConfig) -> Path:
     )
     print(f"[panel] saved {path}  D={D - sl} N={N} F={len(FEATURES)}  "
           f"avg eligible/day={eligible[sl:].sum(1).mean():.0f}  ({time.time() - t0:.1f}s)")
+    mode = cfg.effective_sentiment_mode()
+    if mode != "off":
+        news_npz = out / "news_features.npz"
+        if news_npz.exists():
+            from .news_features import merge_news_into_panel
+            merge_news_into_panel(path, news_npz, dsa_only=(mode == "dsa"))
+        else:
+            print(f"[panel] warning: {news_npz} not found; run scripts/build_news_sentiment_features.py first")
     return path
+
+
+def apply_sentiment_switch(panel: Dict[str, np.ndarray], cfg: SFConfig) -> Dict[str, np.ndarray]:
+    """Filter or attach sentiment/news features in-memory according to ``cfg.effective_sentiment_mode()``.
+
+    Enables instant ablation studies (``off`` vs ``dsa`` vs ``news`` vs ``all``) without rebuilding ``panel.npz``.
+    """
+    from .dsa_sentiment import DSA_MARKET_FEATURES, DSA_STOCK_FEATURES
+    from .news_features import LLM_NEWS_FEATURES, NEWS_FEATURES
+
+    mode = cfg.effective_sentiment_mode()
+    f_names = [str(x) for x in panel["feature_names"]]
+    m_names = [str(x) for x in panel["market_names"]]
+
+    base_f_idx = [i for i, nm in enumerate(f_names) if nm not in NEWS_FEATURES]
+    base_m_idx = [i for i, nm in enumerate(m_names) if nm not in DSA_MARKET_FEATURES]
+
+    if mode == "off":
+        panel["feats"] = panel["feats"][:, :, base_f_idx]
+        panel["feature_names"] = np.asarray([f_names[i] for i in base_f_idx])
+        panel["market"] = panel["market"][:, base_m_idx]
+        panel["market_names"] = np.asarray([m_names[i] for i in base_m_idx])
+        return panel
+
+    want_stock = (
+        list(DSA_STOCK_FEATURES) if mode == "dsa"
+        else (list(LLM_NEWS_FEATURES) if mode == "news" else list(NEWS_FEATURES))
+    )
+    want_mkt = list(DSA_MARKET_FEATURES) if mode in {"dsa", "all"} else []
+
+    # Check if all requested channels already exist in panel; otherwise load missing ones from news_features.npz
+    missing_stock = [nm for nm in want_stock if nm not in f_names]
+    missing_mkt = [nm for nm in want_mkt if nm not in m_names]
+
+    news_data = None
+    if missing_stock or missing_mkt:
+        news_npz = Path(cfg.data_dir) / "news_features.npz"
+        if news_npz.exists():
+            news_data = {k: v for k, v in np.load(news_npz, allow_pickle=False).items()}
+        else:
+            print(
+                f"[panel] warning: {news_npz} not found for sentiment_mode={mode!r}; "
+                "using available channels only (run scripts/build_news_sentiment_features.py first)"
+            )
+
+    base_feats = panel["feats"][:, :, base_f_idx]
+    base_f_names = [f_names[i] for i in base_f_idx]
+    base_mkt = panel["market"][:, base_m_idx]
+    base_m_names = [m_names[i] for i in base_m_idx]
+
+    p_dates = [str(d)[:10] for d in panel["dates"]]
+    p_tickers = [_norm_ticker(t) for t in panel["tickers"]]
+
+    extra_f_list = []
+    added_f_names = []
+    if want_stock:
+        if news_data is not None:
+            n_dates = [str(d)[:10] for d in news_data["dates"]]
+            n_tickers = [_norm_ticker(t) for t in news_data["tickers"]]
+            n_f_names = [str(x) for x in news_data["feature_names"]]
+            d_map = {d: i for i, d in enumerate(n_dates)}
+            t_map = {t: j for j, t in enumerate(n_tickers)}
+            p_di = [i for i, d in enumerate(p_dates) if d in d_map]
+            n_di = [d_map[p_dates[i]] for i in p_di]
+            p_tj = [j for j, t in enumerate(p_tickers) if t in t_map]
+            n_tj = [t_map[p_tickers[j]] for j in p_tj]
+        for nm in want_stock:
+            if nm in f_names:
+                j = f_names.index(nm)
+                extra_f_list.append(panel["feats"][:, :, j : j + 1])
+                added_f_names.append(nm)
+            elif news_data is not None and nm in n_f_names:
+                k = n_f_names.index(nm)
+                arr = np.zeros((len(p_dates), len(p_tickers), 1), dtype=np.float16)
+                if p_di and p_tj:
+                    arr[np.ix_(p_di, p_tj, [0])] = news_data["feats"][np.ix_(n_di, n_tj, [k])]
+                extra_f_list.append(arr)
+                added_f_names.append(nm)
+
+    if extra_f_list:
+        panel["feats"] = np.concatenate([base_feats] + extra_f_list, axis=2)
+        panel["feature_names"] = np.asarray(base_f_names + added_f_names)
+    else:
+        panel["feats"] = base_feats
+        panel["feature_names"] = np.asarray(base_f_names)
+
+    extra_m_list = []
+    added_m_names = []
+    if want_mkt:
+        if news_data is not None and "market" in news_data:
+            n_dates = [str(d)[:10] for d in news_data["dates"]]
+            n_m_names = [str(x) for x in news_data["market_names"]]
+            d_map = {d: i for i, d in enumerate(n_dates)}
+            p_di = [i for i, d in enumerate(p_dates) if d in d_map]
+            n_di = [d_map[p_dates[i]] for i in p_di]
+        for nm in want_mkt:
+            if nm in m_names:
+                j = m_names.index(nm)
+                extra_m_list.append(panel["market"][:, j : j + 1])
+                added_m_names.append(nm)
+            elif news_data is not None and "market" in news_data and nm in n_m_names:
+                k = n_m_names.index(nm)
+                arr = np.zeros((len(p_dates), 1), dtype=np.float32)
+                if p_di:
+                    arr[p_di, 0] = news_data["market"][n_di, k]
+                extra_m_list.append(arr)
+                added_m_names.append(nm)
+
+    if extra_m_list:
+        panel["market"] = np.concatenate([base_mkt] + extra_m_list, axis=1)
+        panel["market_names"] = np.asarray(base_m_names + added_m_names)
+    else:
+        panel["market"] = base_mkt
+        panel["market_names"] = np.asarray(base_m_names)
+
+    return panel
 
 
 def load_panel(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]:
@@ -200,4 +324,5 @@ def load_panel(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]:
     if rebuild or not path.exists():
         build_panel(cfg)
     z = np.load(path, allow_pickle=False)
-    return {k: z[k] for k in z.files}
+    panel = {k: z[k] for k in z.files}
+    return apply_sentiment_switch(panel, cfg)

@@ -72,10 +72,11 @@ class FMPSettings(BaseSettings):
 
 
 class OpenAISettings(BaseSettings):
-    """OpenAI GPT configuration settings."""
-    api_key: Optional[SecretStr] = None
-    model: str = "gpt-4o-mini"
-    request_timeout: int = 30
+    """OpenAI-compatible LLM configuration settings (defaults to local qwen3.8)."""
+    api_key: Optional[SecretStr] = SecretStr("sk-56fb1e6cb2b743248091517b76f1ffee")
+    base_url: str = "https://cline.ssdsadasfdasf.xyz/v1"
+    model: str = "qwen3.8"
+    request_timeout: int = 45
 
     class Config:
         env_prefix = "OPENAI_"
@@ -120,6 +121,16 @@ class StrategySettings(BaseSettings):
 
     class Config:
         env_prefix = "STRATEGY_"
+
+
+class StockFormerSettings(BaseSettings):
+    """StockFormer ablation & sentiment factor switches (env: SF_*)."""
+    use_sentiment_factors: bool = False
+    sentiment_mode: str = "dsa"  # off | dsa | news | all
+    profile: str = "auto"        # auto | 5090 | pro5000 | h100 | small | cpu
+
+    class Config:
+        env_prefix = "SF_"
 
 
 class TradingSettings(BaseSettings):
@@ -175,6 +186,7 @@ class FinRLSettings(BaseSettings):
     openai: OpenAISettings = OpenAISettings()
     data: DataSettings = DataSettings()
     strategy: StrategySettings = StrategySettings()
+    stock_former: StockFormerSettings = StockFormerSettings()
     trading: TradingSettings = TradingSettings()
     web: WebSettings = WebSettings()
     logging: LoggingSettings = LoggingSettings()

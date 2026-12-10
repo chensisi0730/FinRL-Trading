@@ -17,6 +17,10 @@ class SFConfig:
     start: str = "2007-01-01"
     use_membership: bool = True        # only stocks that were in the S&P 500 on date t (reduces survivorship bias)
     min_history: int = 252             # days of price history required before a stock is eligible
+    # ------------------------------------------------- sentiment ablation switch
+    use_sentiment_factors: bool = False  # master toggle: False = 20+6 baseline, True = include sentiment factors
+    sentiment_mode: str = "dsa"          # "off" | "dsa" (7 full-history) | "news" (5 LLM news) | "all" (9 stock + 3 market)
+    use_news_features: bool = False      # legacy alias: True implies sentiment_mode="all" when master toggle is unset
 
     # ----------------------------------------------------------------- model
     lookback: int = 64                 # trading days per sample
@@ -44,6 +48,9 @@ class SFConfig:
     seed: int = 7
     device: str = "cuda"
     compile: bool = False
+    # ---------------------------------------------------- hardware scaling profile
+    profile: str = "auto"              # auto | 5090 | pro5000 | h100 | small | cpu (see profiles.py)
+    data_parallel: bool = False        # split each step over all visible GPUs (h100 profile turns this on)
 
     # -------------------------------------------------------------- portfolio
     top_k: int = 25
@@ -52,4 +59,19 @@ class SFConfig:
     cost_bps: float = 10.0             # one-way, per unit turnover
     trend_gate: bool = False           # scale to cash when SPY < MA200
     gate_exposure: float = 0.0         # equity exposure when gate is off
+    short_ratio: float = 0.0           # optional short book exposure (hard-capped at 0.30 = 30%)
+    short_k: int = 10                  # number of short positions when short_ratio > 0
     test_years: List[int] = field(default_factory=lambda: list(range(2015, 2027)))
+
+    def effective_sentiment_mode(self) -> str:
+        """Return active sentiment ablation mode: 'off', 'dsa', 'news', or 'all'."""
+        mode = str(self.sentiment_mode or "dsa").strip().lower()
+        if mode == "off":
+            return "off"
+        if self.use_sentiment_factors:
+            if mode not in {"dsa", "news", "all"}:
+                raise ValueError(f"Invalid sentiment_mode={self.sentiment_mode!r}; expected off|dsa|news|all")
+            return mode
+        if self.use_news_features:
+            return "all"
+        return "off"

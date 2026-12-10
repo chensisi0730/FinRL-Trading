@@ -166,8 +166,9 @@ class FMPFetcher(BaseDataFetcher, DataSource):
         self.offline_mode = not bool(self.api_key)
         self._openai_client = None
         self._openai_api_key: Optional[str] = None
+        self._openai_base_url: str = "https://cline.ssdsadasfdasf.xyz/v1"
         self._sentiment_model: Optional[str] = None
-        self._sentiment_request_timeout: int = 30
+        self._sentiment_request_timeout: int = 45
         self._init_sentiment_settings()
 
     def is_available(self) -> bool:
@@ -188,15 +189,18 @@ class FMPFetcher(BaseDataFetcher, DataSource):
             return None
 
     def _init_sentiment_settings(self) -> None:
-        """Load GPT sentiment analysis configuration."""
+        """Load OpenAI-compatible LLM sentiment analysis configuration."""
         try:
             from src.config.settings import get_config
             config = get_config()
             openai_cfg = getattr(config, 'openai', None)
             if openai_cfg and openai_cfg.api_key:
                 self._openai_api_key = openai_cfg.api_key.get_secret_value()
+                self._openai_base_url = getattr(
+                    openai_cfg, 'base_url', 'https://cline.ssdsadasfdasf.xyz/v1'
+                ).rstrip('/')
                 self._sentiment_model = openai_cfg.model
-                self._sentiment_request_timeout = getattr(openai_cfg, 'request_timeout', 30) or 30
+                self._sentiment_request_timeout = getattr(openai_cfg, 'request_timeout', 45) or 45
             else:
                 self._openai_api_key = None
                 self._sentiment_model = None
@@ -206,7 +210,7 @@ class FMPFetcher(BaseDataFetcher, DataSource):
             self._sentiment_model = None
 
     def _get_openai_client(self):
-        """Lazily initialize OpenAI client."""
+        """Lazily initialize OpenAI client if openai SDK is installed."""
         if not self._openai_api_key:
             return None
         if self._openai_client is not None:
@@ -214,10 +218,13 @@ class FMPFetcher(BaseDataFetcher, DataSource):
         try:
             from openai import OpenAI
         except ImportError:
-            logger.warning("openai package not installed; sentiment analysis unavailable")
             return None
         try:
-            self._openai_client = OpenAI(api_key=self._openai_api_key)
+            self._openai_client = OpenAI(
+                api_key=self._openai_api_key,
+                base_url=self._openai_base_url,
+                timeout=self._sentiment_request_timeout,
+            )
         except Exception as exc:
             logger.warning(f"Failed to initialize OpenAI client: {exc}")
             self._openai_client = None
@@ -377,19 +384,20 @@ class FMPFetcher(BaseDataFetcher, DataSource):
         return {}
 
     def _annotate_sentiment(self, articles: List[Dict[str, Any]], sentiment_model: Optional[str] = None) -> None:
-        """Call GPT API to annotate sentiment for a batch of news articles."""
+        """Call OpenAI-compatible LLM API (HTTP fallback supported) to annotate sentiment."""
         if not articles:
             return
 
-        client = self._get_openai_client()
-        if not client:
-            logger.info("OpenAI client unavailable, skip sentiment analysis")
+        if not self._openai_api_key:
+            logger.info("OpenAI API key unavailable, skip sentiment analysis")
             return
 
         model = sentiment_model or self._sentiment_model
         if not model:
             logger.info("Sentiment model not configured, skip sentiment analysis")
             return
+
+        client = self._get_openai_client()
 
         for article in articles:
             title = (article.get('title') or '').strip()
@@ -406,16 +414,40 @@ class FMPFetcher(BaseDataFetcher, DataSource):
             )
 
             try:
-                response = client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": "你是一名金融新闻情绪分析助手，只输出JSON。"},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.1,
-                    max_tokens=60
-                )
-                message = response.choices[0].message.content.strip()
+                if client is not None:
+                    response = client.chat.completions.create(
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": "你是一名金融新闻情绪分析助手，只输出JSON。"},
+                            {"role": "user", "content": prompt}
+                        ],
+                        temperature=0.1,
+                        max_tokens=200,
+                        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                    )
+                    message = (response.choices[0].message.content or "").strip()
+                else:
+                    resp = requests.post(
+                        f"{self._openai_base_url}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {self._openai_api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": model,
+                            "messages": [
+                                {"role": "system", "content": "你是一名金融新闻情绪分析助手，只输出JSON。"},
+                                {"role": "user", "content": prompt},
+                            ],
+                            "temperature": 0.1,
+                            "max_tokens": 200,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                        },
+                        timeout=self._sentiment_request_timeout,
+                    )
+                    resp.raise_for_status()
+                    message = (resp.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+
                 parsed = self._parse_sentiment_response(message)
                 if parsed.get('sentiment'):
                     article['sentiment'] = parsed['sentiment']
