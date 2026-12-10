@@ -13,19 +13,24 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-def compute_metrics(rets: pd.Series, cost_bps: float = 0.0, turnover: Optional[pd.Series] = None) -> Dict[str, float]:
+def compute_metrics(
+    rets: pd.Series,
+    cost_bps: float = 0.0,
+    turnover: Optional[pd.Series] = None,
+    bars_per_year: float = 252.0,
+) -> Dict[str, float]:
     r = rets.dropna()
     if turnover is not None:
         r = r - turnover.reindex(r.index).fillna(0.0) * (cost_bps / 1e4)
     eq = (1.0 + r).cumprod()
     n = len(r)
-    years = n / 252.0 if n else 0.0
+    years = n / float(bars_per_year) if n else 0.0
     total = float(eq.iloc[-1] - 1.0) if n else 0.0
     cagr = float(eq.iloc[-1] ** (1.0 / years) - 1.0) if years > 0 else 0.0
-    vol = float(r.std() * np.sqrt(252.0)) if n else 0.0
-    sharpe = float(r.mean() / (r.std() + 1e-12) * np.sqrt(252.0)) if n else 0.0
+    vol = float(r.std() * np.sqrt(bars_per_year)) if n else 0.0
+    sharpe = float(r.mean() / (r.std() + 1e-12) * np.sqrt(bars_per_year)) if n else 0.0
     downside = r[r < 0]
-    sortino = float(r.mean() / (downside.std() + 1e-12) * np.sqrt(252.0)) if len(downside) > 5 else 0.0
+    sortino = float(r.mean() / (downside.std() + 1e-12) * np.sqrt(bars_per_year)) if len(downside) > 5 else 0.0
     dd = eq / eq.cummax() - 1.0
     maxdd = float(dd.min()) if n else 0.0
     calmar = float(cagr / abs(maxdd)) if maxdd < 0 else 0.0
@@ -43,15 +48,16 @@ def report(
     cost_bps: float,
     turnover: Optional[pd.Series] = None,
     title: str = "RL Portfolio (OOS)",
+    bars_per_year: float = 252.0,
 ) -> pd.DataFrame:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    rows = [{"Strategy": title, **compute_metrics(strategy_rets, cost_bps, turnover)}]
+    rows = [{"Strategy": title, **compute_metrics(strategy_rets, cost_bps, turnover, bars_per_year=bars_per_year)}]
     if turnover is not None:
         rows[0]["AvgTurnover"] = float(turnover.mean())
     for name, r in benchmarks.items():
-        rows.append({"Strategy": name, **compute_metrics(r.reindex(strategy_rets.index))})
+        rows.append({"Strategy": name, **compute_metrics(r.reindex(strategy_rets.index), bars_per_year=bars_per_year)})
     table = pd.DataFrame(rows)
 
     table.to_csv(out / "oos_metrics.csv", index=False)

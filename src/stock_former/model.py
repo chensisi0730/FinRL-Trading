@@ -20,6 +20,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class Block(nn.Module):
@@ -48,13 +49,14 @@ class Block(nn.Module):
 class StockFormer(nn.Module):
     def __init__(self, n_features: int, n_market: int, lookback: int = 64, patch: int = 4,
                  d_model: int = 256, t_layers: int = 3, x_layers: int = 2, heads: int = 8,
-                 dropout: float = 0.15):
+                 dropout: float = 0.15, activation_checkpointing: bool = False):
         super().__init__()
         assert lookback % patch == 0
         self.n_features = n_features
         self.n_market = n_market
         self.patch = patch
         self.n_tok = lookback // patch
+        self.activation_checkpointing = activation_checkpointing
         self.embed = nn.Linear(n_features * patch, d_model)
         self.pos = nn.Parameter(torch.randn(1, self.n_tok, d_model) * 0.02)
         self.cls = nn.Parameter(torch.zeros(1, 1, d_model))
@@ -75,13 +77,14 @@ class StockFormer(nn.Module):
         h = x.permute(0, 2, 1, 3).reshape(B * N, self.n_tok, self.patch * Fe)
         h = self.embed(h) + self.pos
         h = torch.cat([self.cls.expand(B * N, -1, -1), h], dim=1)
+        use_ckpt = self.training and self.activation_checkpointing
         for blk in self.t_blocks:
-            h = blk(h)
+            h = checkpoint(blk, h, None, use_reentrant=False) if use_ckpt else blk(h)
         h = self.t_norm(h[:, 0]).view(B, N, -1)          # per-stock embedding
         h = h + self.mkt(mkt).unsqueeze(1)
         # cross-sectional attention; ineligible stocks are hidden as keys
         am = mask[:, None, None, :]                       # [B,1,1,N] bool, True = attend
         for blk in self.x_blocks:
-            h = blk(h, attn_mask=am)
+            h = checkpoint(blk, h, am, use_reentrant=False) if use_ckpt else blk(h, attn_mask=am)
         out = self.head(self.x_norm(h)).float()
         return out[..., 0], out[..., 1]

@@ -34,10 +34,15 @@ def _norm_ticker(t: str) -> str:
 
 
 def _xs_zscore(a: np.ndarray, clip: float = 5.0) -> np.ndarray:
-    """Cross-sectional (per date, axis=1) robust z-score, NaN-safe."""
-    med = np.nanmedian(a, axis=1, keepdims=True)
-    mad = np.nanmedian(np.abs(a - med), axis=1, keepdims=True) * 1.4826 + 1e-8
-    z = np.clip((a - med) / mad, -clip, clip)
+    """Cross-sectional (per date, axis=1) robust z-score, NaN-safe (zero-warning on warmup rows)."""
+    valid_row = np.isfinite(a).any(axis=1)
+    z = np.zeros_like(a, dtype=np.float64)
+    if not valid_row.any():
+        return z
+    sub = a[valid_row]
+    med = np.nanmedian(sub, axis=1, keepdims=True)
+    mad = np.nanmedian(np.abs(sub - med), axis=1, keepdims=True) * 1.4826 + 1e-8
+    z[valid_row] = np.clip((sub - med) / mad, -clip, clip)
     return z
 
 

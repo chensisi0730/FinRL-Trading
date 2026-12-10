@@ -106,14 +106,19 @@ class GPUPanel:
 
 
 def _build_model(cfg: SFConfig, gp: GPUPanel) -> StockFormer:
-    return StockFormer(gp.F, gp.M, cfg.lookback, cfg.patch, cfg.d_model, cfg.t_layers,
-                       cfg.x_layers, cfg.heads, cfg.dropout).to(gp.device)
+    return StockFormer(
+        gp.F, gp.M, cfg.lookback, cfg.patch, cfg.d_model, cfg.t_layers,
+        cfg.x_layers, cfg.heads, cfg.dropout,
+        activation_checkpointing=bool(getattr(cfg, "activation_checkpointing", False)),
+    ).to(gp.device)
 
 
 @torch.no_grad()
 def predict(models: List[StockFormer], gp: GPUPanel, idx: np.ndarray, cfg: SFConfig,
-            batch: int = 128) -> np.ndarray:
+            batch: Optional[int] = None) -> np.ndarray:
     """Ensemble score [len(idx), N]; per-model scores z-scored cross-sectionally, NaN if ineligible."""
+    if batch is None:
+        batch = min(128, max(4, int(cfg.batch_dates) * 2))
     out = np.full((len(idx), gp.N), np.nan, dtype=np.float32)
     for mdl in models:
         mdl.eval()
@@ -152,23 +157,29 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
               seed: int, log_prefix: str = "") -> Tuple[StockFormer, float, Dict[str, float]]:
     set_seed(seed)
     model = _build_model(cfg, gp)
-    fwd = torch.compile(model) if cfg.compile else model
+    use_dp = bool(getattr(cfg, "multi_gpu", False) and gp.device.type == "cuda" and torch.cuda.device_count() > 1)
+    if use_dp:
+        fwd = torch.nn.DataParallel(model)
+    else:
+        fwd = torch.compile(model) if cfg.compile else model
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay,
                             betas=(0.9, 0.95), fused=gp.device.type == "cuda")
     B = cfg.batch_dates
-    steps_per_epoch = max(1, len(train_idx) // B)
+    accum = max(1, int(getattr(cfg, "grad_accum", 1)))
+    micro_steps = max(1, len(train_idx) // B)
+    steps_per_epoch = max(1, micro_steps // accum)
     total = steps_per_epoch * cfg.epochs
 
     def lr_at(step):
         if step < cfg.warmup_steps:
-            return (step + 1) / cfg.warmup_steps
+            return (step + 1) / max(1, cfg.warmup_steps)
         p = (step - cfg.warmup_steps) / max(1, total - cfg.warmup_steps)
         return 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * min(1.0, p)))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
     best, best_state, bad = -1e9, None, 0
     tr = torch.as_tensor(train_idx, device=gp.device, dtype=torch.long)
-    tokens_per_step = B * gp.N * (cfg.lookback // cfg.patch + 1)
+    tokens_per_step = B * accum * gp.N * (cfg.lookback // cfg.patch + 1)
     step, t_train = 0, 0.0
     for ep in range(cfg.epochs):
         model.train()
@@ -177,26 +188,28 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
         t0 = time.time()
         loss_sum = torch.zeros((), device=gp.device)
         for i in range(steps_per_epoch):
-            t = perm[i * B:(i + 1) * B]
-            x = gp.window(t, cfg.lookback)
-            if cfg.feat_noise > 0:
-                x = x + cfg.feat_noise * torch.randn_like(x)
-            elig = gp.elig[t]
-            keep = elig & (torch.rand(elig.shape, device=gp.device) > cfg.stock_dropout)
-            m_y = keep & gp.has_y[t]
-            m_a = keep & gp.has_y_aux[t]
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gp.device.type == "cuda"):
-                s, a = fwd(x, keep, gp.market[t])
-            y, ya = gp.y[t], gp.y_aux[t]
-            loss = (-_masked_ic(s, y, m_y).mean()
-                    + cfg.listnet_weight * _listnet(s, y, m_y).mean() / math.log(gp.N)
-                    + cfg.aux_weight * -_masked_ic(a, ya, m_a).mean())
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            for a_idx in range(accum):
+                m_idx = i * accum + a_idx
+                t = perm[m_idx * B:(m_idx + 1) * B]
+                x = gp.window(t, cfg.lookback)
+                if cfg.feat_noise > 0:
+                    x = x + cfg.feat_noise * torch.randn_like(x)
+                elig = gp.elig[t]
+                keep = elig & (torch.rand(elig.shape, device=gp.device) > cfg.stock_dropout)
+                m_y = keep & gp.has_y[t]
+                m_a = keep & gp.has_y_aux[t]
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gp.device.type == "cuda"):
+                    s, a = fwd(x, keep, gp.market[t])
+                y, ya = gp.y[t], gp.y_aux[t]
+                loss = (-_masked_ic(s.float(), y, m_y).mean()
+                        + cfg.listnet_weight * _listnet(s.float(), y, m_y).mean() / math.log(gp.N)
+                        + cfg.aux_weight * -_masked_ic(a.float(), ya, m_a).mean()) / accum
+                loss.backward()
+                loss_sum += loss.detach()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             opt.step()
             sched.step()
-            loss_sum += loss.detach()
             step += 1
         torch.cuda.synchronize()
         dt = time.time() - t0
@@ -293,7 +306,8 @@ def _trend_gate(spy: np.ndarray, cfg: SFConfig) -> np.ndarray:
 
 
 # ---------------------------------------------------------------- pipeline
-def _fold_indices(dates: pd.DatetimeIndex, year: int, cfg: SFConfig, gp: GPUPanel, min_elig: int = 50):
+def _fold_indices(dates: pd.DatetimeIndex, year: int, cfg: SFConfig, gp: GPUPanel, min_elig: int = 40,
+                  bars_per_year: int = 252):
     D = len(dates)
     n_elig = gp.elig.sum(1).cpu().numpy()
     has_y_any = gp.has_y.sum(1).cpu().numpy()
@@ -304,7 +318,8 @@ def _fold_indices(dates: pd.DatetimeIndex, year: int, cfg: SFConfig, gp: GPUPane
     gap = cfg.horizon + 1
     t0 = test[0]
     val_end = t0 - gap
-    val_start = val_end - 252
+    val_len = min(int(bars_per_year), max(140, max(0, val_end - cfg.lookback) // 4))
+    val_start = val_end - val_len
     val = np.where(ok & (has_y_any >= min_elig) & (np.arange(D) >= val_start) & (np.arange(D) < val_end))[0]
     train = np.where(ok & (has_y_any >= min_elig) & (np.arange(D) < val_start - gap))[0]
     return train, val, test
@@ -319,14 +334,15 @@ def walk_forward(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> pd.DataFrame:
     D, N = gp.D, gp.N
     oos = np.full((D, N), np.nan, dtype=np.float32)
     fold_rows = []
+    bars_per_year = int(panel.get("bars_per_year", 252))
     mon = GPUMonitor()
     with mon:
         for year in cfg.test_years:
-            fi = _fold_indices(dates, year, cfg, gp)
+            fi = _fold_indices(dates, year, cfg, gp, bars_per_year=bars_per_year)
             if fi is None:
                 continue
             train, val, test = fi
-            if len(train) < 500 or len(val) < 100:
+            if len(train) < 400 or len(val) < 80:
                 print(f"[fold {year}] insufficient data (train {len(train)}, val {len(val)}), skip")
                 continue
             print(f"\n[fold {year}] train {len(train)} dates ({dates[train[0]].date()}..{dates[train[-1]].date()}) | "
@@ -376,7 +392,7 @@ def walk_forward(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> pd.DataFrame:
     bench = {"Momentum12-1 TopK (same rules)": mom_net, "EW eligible universe": ew,
              "SPY": pd.Series(np.nan_to_num(spy_r), index=idx_dates)}
     title = f"StockFormer Top{cfg.top_k} (OOS, net {cfg.cost_bps:.0f}bps)"
-    table = report(sf_net, bench, cfg.out_dir, 0.0, None, title=title)
+    table = report(sf_net, bench, cfg.out_dir, 0.0, None, title=title, bars_per_year=float(panel.get("bars_per_year", 252.0)))
     table.loc[0, "AvgTurnover"] = float(sf_turn.mean())
     table.loc[1, "AvgTurnover"] = float(mom_turn.mean())
     table.to_csv(out / "oos_metrics.csv", index=False)
@@ -425,7 +441,7 @@ def rebacktest_saved(cfg: SFConfig, panel: Dict[str, np.ndarray], scores_path: O
     tag = (" + TrendGate" if cfg.trend_gate else "") + s_tag
     title = f"StockFormer Top{cfg.top_k}{tag} (OOS, net {cfg.cost_bps:.0f}bps)"
     out = Path(cfg.out_dir)
-    table = report(sf_net, bench, cfg.out_dir, 0.0, None, title=title)
+    table = report(sf_net, bench, cfg.out_dir, 0.0, None, title=title, bars_per_year=float(panel.get("bars_per_year", 252.0)))
     table.loc[0, "AvgTurnover"] = float(sf_turn.mean())
     table.loc[1, "AvgTurnover"] = float(mom_turn.mean())
     suffix = ("_ls" if getattr(cfg, "short_ratio", 0.0) > 0 else "") + ("_gated" if cfg.trend_gate else "_re")
@@ -441,10 +457,12 @@ def train_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> List[StockFormer
     n_elig = gp.elig.sum(1).cpu().numpy()
     has_y = gp.has_y.sum(1).cpu().numpy()
     ok = np.where((np.arange(D) >= cfg.lookback - 1) & (n_elig >= 50) & (has_y >= 50))[0]
+    bars_per_year = int(panel.get("bars_per_year", 252))
     gap = cfg.horizon + 1
-    val = ok[-252:]
+    val_len = min(bars_per_year, max(140, len(ok) // 5))
+    val = ok[-val_len:]
     train = ok[ok < val[0] - gap]
-    print(f"[final] train {len(train)} dates -> {dates[train[-1]].date()} | val {len(val)} -> {dates[val[-1]].date()}")
+    print(f"[final] train {len(train)} bars -> {dates[train[-1]]} | val {len(val)} -> {dates[val[-1]]}")
     models = []
     with GPUMonitor() as mon:
         for e in range(cfg.ensemble):
@@ -503,7 +521,8 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
     sig = {"date": str(panel["dates"][t]), "weights": weights,
            "long_exposure": long_exp, "short_exposure": short_exp,
            "cash": round(max(0.0, 1.0 - (long_exp + short_exp)), 6),
-           "model": "stock_former_v1", "sentiment_mode": cfg.effective_sentiment_mode(),
+           "model": "stock_former_v1", "hw_profile": cfg.hw_profile,
+           "sentiment_mode": cfg.effective_sentiment_mode(),
            "n_features": int(panel["feats"].shape[2]), "n_market": int(panel["market"].shape[1]),
            "top_k": cfg.top_k,
            "scores_top": {tickers[j]: round(float(s[j]), 3) for j in np.argsort(-np.nan_to_num(s, nan=-9))[:40]},

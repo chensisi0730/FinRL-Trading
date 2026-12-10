@@ -284,3 +284,73 @@ $PY scripts/compare_sentiment_modes.py --dir off=src/strategies/output/stock_for
 - **比效果（训练 + 回测）**：`walkforward --sentiment <模式> --out-dir <不同输出目录>`
 - **出信号（推理）**：`signal --sentiment <与该模型训练时一致的模式> --out-dir <对应模型目录>`
 - **结果核对**：看日志首行 `F=`/`M=` 数值，以及 `data/stock_former/weights_latest.json` 里的 `sentiment_mode` / `n_features` / `n_market` 字段（该文件每次推理都会**覆盖写入**，只反映最近一次运行；各模式的模型与绩效表则分别保存在各自的 `--out-dir` 下）。
+
+---
+
+## 六、三台主机硬件档位与 10B+（百亿参数）模型一键切换（`--hw`）
+
+系统内置跨主机硬件档位开关 `--hw`（也可在 `.env` 中设置 `SF_HW_PROFILE=auto`），方便在 **`RTX 5090 32G`、`PRO 5000 72G`、`4 卡 H100 80G（320G 总显存）`** 三台电脑间无缝切换模型规模：
+
+### 1. 日线（`1d`）与 1 小时线（`1h`）各档位模型规模对照
+
+| 档位参数 (`--hw`) | 适用电脑 | 日线 (`1d`) 参数量 | 小时线 (`1h`) 参数量 | 并行与显存优化机制 |
+| :--- | :--- | :---: | :---: | :--- |
+| `5090` | `RTX 5090` 32G（单卡） | `4.05M` (`d=256, 3+2层`) | `12.65M` (`d=384, 4+3层`) | 单卡 + `torch.compile`（图编译加速） |
+| `pro5000` | `PRO 5000` 72G（单卡） | `12.62M` (`d=384, 4+3层`) | `85.81M` (`d=768, 8+4层`) | 单卡大窗口 + `torch.compile` |
+| `h100x4` | 4 卡 `H100` 80G（320G） | `31.86M` (`d=512, 6+4层`) | `202.81M` (`d=1024, 12+4层`) | 单命令 `DataParallel`（4卡数据并行） |
+| `h100x4_1b` | 4 卡 `H100` 80G（320G） | `1.21B`（12.1 亿参数） | `1.21B` (`d=2048, 20+4层`) | `torchrun` + `FSDP FULL_SHARD` + 梯度检查点 |
+| `h100x4_10b` | 4 卡 `H100` 80G（320G） | `10.09B`（100.9 亿参数） | `10.09B` (`d=4096, 44+6层`) | `torchrun` + `FSDP FULL_SHARD` + 梯度累积 `2×8` |
+| `auto` | 自动探测当前主机显卡 | 自动匹配 | 自动匹配 | 按可见卡数与单卡显存自动选择甜区档位 |
+
+---
+
+## 七、StockFormer 1 小时线（`1h`）高频训练与多空交易流水线
+
+核心入口：`scripts/run_stockformer_1h.py`（底层由低耦合模块 `src/stock_former/data_1h.py` 与 `src/stock_former/distributed.py` 驱动）。
+
+- **跨数据源时间戳自动对齐**：自动合并 `data/top500_20y_1h/tickers/*_1h.csv`（或汇总表 `top500_combined_1h_20y.csv`），将 `IBKR`（盈透证券整点 `15:00 UTC`）与 `Yahoo Finance`（雅虎财经半点 `15:30 UTC`）统一映射为美东常规交易时段（`09:30 ~ 15:30 ET`）每天 **7 根标准小时 K 线**，并以 `patch=7`（即每 1 个词元完整编码 1 个交易日的日内 7 小时轨迹）送入神经网络。
+
+### 1. 构建 1 小时线面板（新下载完 `data/top500_20y_1h/` 后执行一次）
+```bash
+PY=/home/css/miniconda3/bin/python3
+
+# 自动并发读取 data/top500_20y_1h/tickers/*_1h.csv，生成 data/stock_former_1h/panel_1h.npz
+$PY scripts/run_stockformer_1h.py prepare
+```
+
+### 2. 在三台不同电脑上启动小时线模型训练
+```bash
+# ① 在 RTX 5090 (32G) 或 PRO 5000 (72G) 上自动识别显卡做滚动回测 + 最终模型训练
+$PY scripts/run_stockformer_1h.py all --hw auto --sentiment dsa
+
+# ② 在 4 卡 H100 (80G×4) 上单命令启动 202.8M 模型 4 卡并行训练
+$PY scripts/run_stockformer_1h.py all --hw h100x4 --sentiment dsa --out-dir src/strategies/output/sf_1h_h100
+
+# ③ 在 4 卡 H100 (320G 总显存) 上用 FSDP（完全分片数据并行）训练 1.21B 或 10.09B（超百亿参数）大模型
+torchrun --nproc_per_node=4 scripts/run_stockformer_1h.py train --hw h100x4_1b --sentiment dsa --out-dir src/strategies/output/sf_1h_1b
+torchrun --nproc_per_node=4 scripts/run_stockformer_1h.py train --hw h100x4_10b --sentiment dsa --out-dir src/strategies/output/sf_1h_10b
+```
+
+### 3. 小时线多空信号推理与 IBKR（盈透证券）模拟盘执行（做空硬上限 3 成）
+```bash
+# 生成 7 成做多 + 3 成做空（空头比例硬封顶 30%）的小时线最新权重
+$PY scripts/run_stockformer_1h.py signal --sentiment dsa --short-ratio 0.30 --short-k 6
+
+# 联动盘前大模型重大利空排雷 + IB 模拟盘（端口 4002）预览调仓单
+$PY scripts/run_stockformer_1h.py execute --pretrade-veto --allow-short --short-ratio 0.30 --dry-run --budget 100000 --ib-port 4002
+```
+
+---
+
+## 八、实盘下单前大模型重大利空排雷与多空风控（`scripts/run_pretrade_risk_filter.py`）
+
+在向 `IBKR`（盈透证券）提交调仓订单前，可通过本地 `qwen3.8` 大模型实时抓取并审查目标持仓近 `72` 小时新闻、散户社区舆情及 `DSA` 大盘红绿灯指标：
+
+```bash
+# 审查最新目标持仓：自动剔除重大实质利空股并顺位安全递补，构建 70% 多头 + 30% 空头组合
+$PY scripts/run_pretrade_risk_filter.py --allow-short --short-ratio 0.30 --short-k 6
+
+# 可选叠加：大盘红灯（<40分）自动降仓保护 + 5日均线乖离率超 10% 防追高拦截
+$PY scripts/run_pretrade_risk_filter.py --allow-short --short-ratio 0.30 --dsa-light-gate --dsa-no-chase-bias 10.0
+```
+审查结果与四维信号归因报告默认落盘至 `data/stock_former/weights_vetoed_latest.json` 与 `data/stock_former/pretrade_veto_report.json`。

@@ -42,22 +42,33 @@ def require_gpu(cfg: SFConfig) -> None:
         raise SystemExit("CUDA not available; pass --device cpu or use /home/css/miniconda3/bin/python3")
     if cfg.device == "cuda":
         configure_cuda()
+        n_gpus = torch.cuda.device_count()
         name = torch.cuda.get_device_name(0)
         total = torch.cuda.get_device_properties(0).total_memory / 2**30
         cap = torch.cuda.get_device_capability(0)
-        print(f"GPU: {name} (sm_{cap[0]}{cap[1]})  {total:.1f} GiB  torch {torch.__version__}", flush=True)
+        dp_tag = f" | multi_gpu={cfg.multi_gpu} (x{n_gpus})" if n_gpus > 1 else ""
+        print(
+            f"GPU: {n_gpus}x {name} (sm_{cap[0]}{cap[1]})  {total:.1f} GiB/GPU  "
+            f"torch {torch.__version__} | hw={cfg.hw_profile}{dp_tag}",
+            flush=True,
+        )
 
 
 def build_cfg(args) -> SFConfig:
     cfg = SFConfig()
+    hw_sel = args.hw
     try:
         from src.config.settings import get_config
         sf_env = getattr(get_config(), "stock_former", None)
         if sf_env is not None:
+            if hw_sel is None:
+                hw_sel = sf_env.hw_profile
             cfg.use_sentiment_factors = bool(sf_env.use_sentiment_factors)
             cfg.sentiment_mode = str(sf_env.sentiment_mode)
     except Exception:  # noqa: BLE001
         pass
+    if hw_sel:
+        cfg.apply_hw_profile(hw_sel)
     if args.batch_dates:
         cfg.batch_dates = args.batch_dates
     if args.epochs:
@@ -115,7 +126,14 @@ def build_cfg(args) -> SFConfig:
     if args.data_dir:
         cfg.data_dir = args.data_dir
     cfg.device = args.device
-    cfg.compile = bool(args.compile)
+    if args.compile:
+        cfg.compile = True
+    if args.no_compile:
+        cfg.compile = False
+    if args.multi_gpu:
+        cfg.multi_gpu = True
+    if args.no_multi_gpu:
+        cfg.multi_gpu = False
     if args.quick:
         cfg.epochs = min(cfg.epochs, 2)
         cfg.ensemble = 1
@@ -223,7 +241,15 @@ def main() -> None:
     ap.add_argument("--out-dir", help="override output directory")
     ap.add_argument("--data-dir", help="override data directory")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument(
+        "--hw",
+        choices=["auto", "5090", "pro5000", "h100x4", "h100x4_1b", "h100x4_10b"],
+        help="hardware profile: auto | 5090 (32G) | pro5000 (72G) | h100x4 | h100x4_1b (1.2B FSDP) | h100x4_10b (10.1B FSDP)",
+    )
+    ap.add_argument("--multi-gpu", action="store_true", help="enable DataParallel across all visible GPUs")
+    ap.add_argument("--no-multi-gpu", action="store_true", help="disable DataParallel even if profile enables it")
     ap.add_argument("--compile", action="store_true", help="torch.compile the model")
+    ap.add_argument("--no-compile", action="store_true", help="disable torch.compile")
     ap.add_argument("--quick", action="store_true", help="smoke-test run (2 folds, 2 epochs, 1 seed)")
     # IBKR execution
     ap.add_argument("--ib-port", type=int, default=4002)
@@ -260,13 +286,26 @@ def main() -> None:
         return
 
     require_gpu(cfg)
+    if not args.batch_dates:
+        cfg.auto_fit_free_vram()
     panel = data_mod.load_panel(cfg, rebuild=args.rebuild)
     print(
         f"Panel: D={len(panel['dates'])} ({panel['dates'][0]}..{panel['dates'][-1]}) "
         f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} M={panel['market'].shape[1]} "
-        f"sentiment={cfg.effective_sentiment_mode()} avg_elig={panel['eligible'].sum(1).mean():.0f}",
+        f"sentiment={cfg.effective_sentiment_mode()} | "
+        f"Model(d={cfg.d_model}, L={cfg.t_layers}+{cfg.x_layers}, H={cfg.heads}, "
+        f"lb={cfg.lookback}, B={cfg.batch_dates}, ens={cfg.ensemble}, dp={cfg.multi_gpu})",
         flush=True,
     )
+
+    from src.stock_former.distributed import cleanup_distributed, is_torchrun, train_fsdp_final
+
+    if cfg.use_fsdp or is_torchrun():
+        try:
+            train_fsdp_final(cfg, panel)
+        finally:
+            cleanup_distributed()
+        return
 
     from src.stock_former import train as train_mod
 
