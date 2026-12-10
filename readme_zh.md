@@ -138,6 +138,7 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
 | `src/trading/ib_manager.py` | IB TWS / IB Gateway 交易管理适配器（兼容 `TradeExecutor`） |
 | `scripts/ib_auto_trader.py` | 全自动定期增量行情同步与买卖轮动守护进程 |
 | `scripts/run_top20_backtest_and_ib_paper.py` | 四大市场日线/小时线 10 年回测与手动调仓工具 |
+| `scripts/sync_to_server.sh` | 一键 rsync 同步本仓库到 `dmin@172.16.200.184:/home/dmin/gen-ego-world/ib/FinRL-Trading/data`（默认排除 `data/`、`.env`、日志；`--only <路径>` 可只传指定项） |
 | `data/top20_10y/` | 四大市场前 20 市值股票 10 年日线数据及元数据 `metadata_top20_summary.csv` |
 | `data/top20_1h/` | 四大市场前 20 市值股票 10 年 1 小时线数据 |
 | `data/backtest_ib_summary/` | 10 年回测绩效总表 `backtest_1d_1h_summary.csv` 与各市场净值曲线 |
@@ -277,9 +278,58 @@ $PY scripts/compare_sentiment_modes.py --dir off=src/strategies/output/stock_for
     --dir dsa=src/strategies/output/stock_former_dsa
 ```
 
-输出列包含：**截面预测力**（`IC_mean` 年均测试集 IC、`IC_t` 显著性 t 值、`IC_pos_years` IC 为正的年份数、`ICIR`）与**组合绩效**（`CAGR` 年化、`Sharpe`、`Sortino`、`MaxDD` 最大回撤、`Calmar`、`WinRate` 胜率、`Turnover` 日均换手），同时存一份 CSV 到 `data/stock_former/sentiment_ablation.csv`。
+输出列包含：**截面预测力**（`IC_mean` 年均测试集 IC（信息系数，衡量排序能力）、`IC_t` 显著性 t 值、`IC_pos_years` IC 为正的年份数、`ICIR`（IC 信息比，衡量稳定性））与**组合绩效**（`CAGR` 年化、`Sharpe`、`Sortino`、`MaxDD` 最大回撤、`Calmar`、`WinRate` 胜率、`Turnover` 日均换手），同时存一份 CSV 到 `data/stock_former/sentiment_ablation.csv`（各缩写释义见文末附录）。
 
-### 7. 一句话总结
+### 7. 四档模式消融实测结果（2015–2026 样本外，扣 10 bps）
+
+> 表内缩写（IC、ICIR、CAGR、Sharpe、Sortino、Calmar、MaxDD、bps 等）见文末「附录：术语与缩写对照（Glossary）」。
+
+四档各跑一遍 `all`（滚动样本外 + 最终 3 种子集成），RTX 5090 每档约 40 分钟。对比口径完全一致：历史成分股池、`2×K` 排名缓冲、5 日调仓、双边 10 bps。
+
+**Top25 多头（默认组合口径）**
+
+| 模式 | 维度 | 年均测试集 IC | IC t 值 | IC 为正年份 | CAGR（年化） | Sharpe | MaxDD（最大回撤） | 日均换手 | 总收益 |
+| :--- | :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| **`off`（基线）** | 20+6 | **0.033** | **4.79** | **11/12** | **21.46%** | **0.94** | -47.40% | 4.24% | **+911.45%** |
+| `dsa` | 24+9 | 0.023 | 2.99 | 10/12 | 19.64% | 0.86 | -46.30% | 4.75% | +744.87% |
+| `news` | 25+6 | 0.016 | 1.77 | 7/12 | 19.60% | 0.86 | -49.19% | 4.41% | +741.93% |
+| `all` | 29+9 | 0.025 | 2.20 | 9/12 | 19.01% | 0.84 | -46.27% | 4.51% | +693.14% |
+
+**换 Top-K 与多空口径的稳健性检查**（CAGR / Sharpe / MaxDD）
+
+| 模式 | Top15 多头 | Top25 多空 70/30 | Top15 多空 70/30 |
+| :--- | :--- | :--- | :--- |
+| `off`（基线） | **25.45% / 1.05 / -47.23%** | **12.17% / 0.84 / -27.63%** | **14.78% / 0.96 / -27.43%** |
+| `dsa` | 18.98% / 0.80 / -49.77% | 9.75% / 0.68 / -26.46% | 9.47% / 0.63 / -29.24% |
+| `news` | 20.04% / 0.85 / -52.94% | 7.08% / 0.51 / -34.20% | 7.41% / 0.51 / -37.48% |
+| `all` | 19.31% / 0.82 / -43.81% | 8.24% / 0.59 / -28.49% | 8.48% / 0.58 / -26.57% |
+
+**分年 IC 的差异主要来自 2023 年**（也是情绪档掉队的核心原因）：
+
+| 年份 | `off` | `dsa` | `news` | `all` |
+| :--- | ---: | ---: | ---: | ---: |
+| 2023 分年 IC | +0.027 | -0.015 | -0.034 | -0.031 |
+| 2023 分年收益 | +22.1% | +9.3% | +2.9% | +12.9% |
+
+**结论**
+
+1. **纯量价基线仍然最强**：`off` 在 IC（0.033，t 值 4.79）、年化、Sharpe、换手（4.24% 最低，摩擦成本最小）四项同时占优，四种组合口径（Top15/Top25 × 多头/70/30 多空）全部第一。
+2. **情绪因子是"稀释"而非"增益"**：加入后 IC 从 0.033 降到 0.016–0.025，Sharpe 从 0.94 降到 0.84–0.86，且换手普遍上升 0.2–0.5 个百分点（因子更新更快，触发更多调仓）。
+3. **`dsa` 的四只个股因子与现有量价特征严重共线**（5 日均线乖离、均线排列、量价情绪、获利盘占比，本质都是价格与成交量的再变换），网络已有动量和波动特征，边际信息几乎为零。
+4. **`news` 的新闻情绪日频噪声最大**：IC 仅 1.77 的 t 值、只有 7/12 年为正，主要败在 2020、2023、2025 三年；新闻覆盖度不均（`news_coverage20`）导致截面可比性差。
+5. **`all` 没有出现"1+1>2"**：把两类情绪因子叠加只换回一点回撤改善（Top15 的 MaxDD 从 -47.23% 收窄到 -43.81%），代价是年化少 6 个百分点。
+
+**实践建议**：生产默认继续用 `--sentiment off`（即默认目录 `src/strategies/output/stock_former`）；情绪档模型保留作**风控旁路**用途（例如 `all` 档回撤略小，可在高波动期做组合层权重混合），不建议直接替换主模型。
+
+复现命令：
+
+```bash
+$PY scripts/compare_sentiment_modes.py --top-k 25
+$PY scripts/compare_sentiment_modes.py --top-k 15
+$PY scripts/compare_sentiment_modes.py --top-k 25 --short-ratio 0.3
+```
+
+### 8. 一句话总结
 
 - **比效果（训练 + 回测）**：`walkforward --sentiment <模式> --out-dir <不同输出目录>`
 - **出信号（推理）**：`signal --sentiment <与该模型训练时一致的模式> --out-dir <对应模型目录>`
@@ -292,6 +342,8 @@ $PY scripts/compare_sentiment_modes.py --dir off=src/strategies/output/stock_for
 系统内置跨主机硬件档位开关 `--hw`（也可在 `.env` 中设置 `SF_HW_PROFILE=auto`），方便在 **`RTX 5090 32G`、`PRO 5000 72G`、`4 卡 H100 80G（320G 总显存）`** 三台电脑间无缝切换模型规模：
 
 ### 1. 日线（`1d`）与 1 小时线（`1h`）各档位模型规模对照
+
+> 档位表中的 `DataParallel`（数据并行）、`FSDP FULL_SHARD`（完全分片数据并行）、`torchrun`（多进程启动器）、梯度检查点、梯度累积等缩写，见文末「附录：术语与缩写对照（Glossary）」。
 
 | 档位参数 (`--hw`) | 适用电脑 | 日线 (`1d`) 参数量 | 小时线 (`1h`) 参数量 | 并行与显存优化机制 |
 | :--- | :--- | :---: | :---: | :--- |
@@ -321,8 +373,11 @@ $PY scripts/run_stockformer_1h.py prepare
 ### 2. 在三台不同电脑上启动小时线模型训练
 ```bash
 # ① 在 RTX 5090 (32G) 或 PRO 5000 (72G) 上自动识别显卡做滚动回测 + 最终模型训练
-$PY scripts/run_stockformer_1h.py all --hw auto --sentiment dsa
-
+/home/css/miniconda3/bin/python3 scripts/run_stockformer_1h.py all --hw auto --sentiment dsa \
+  --batch-dates 24 \
+  --grad-accum 2 \
+  --checkpointing
+  
 # ② 在 4 卡 H100 (80G×4) 上单命令启动 202.8M 模型 4 卡并行训练
 $PY scripts/run_stockformer_1h.py all --hw h100x4 --sentiment dsa --out-dir src/strategies/output/sf_1h_h100
 
@@ -354,3 +409,90 @@ $PY scripts/run_pretrade_risk_filter.py --allow-short --short-ratio 0.30 --short
 $PY scripts/run_pretrade_risk_filter.py --allow-short --short-ratio 0.30 --dsa-light-gate --dsa-no-chase-bias 10.0
 ```
 审查结果与四维信号归因报告默认落盘至 `data/stock_former/weights_vetoed_latest.json` 与 `data/stock_former/pretrade_veto_report.json`。
+
+---
+
+## 附录：术语与缩写对照（Glossary）
+
+### 1. 数据划分与统计检验
+
+| 术语 | 中文释义 |
+| :--- | :--- |
+| **Walk-forward（滚动样本外）** | 按年份逐年向前推进：每年只用该年之前的数据训练、在该年做样本外测试，模拟"当时真实能做出来的模型" |
+| **Fold（折）** | 滚动验证中的单个年份切片，本项目 2015–2026 共 12 折 |
+| **Train / Validation / Test（训练 / 验证 / 测试集）** | 训练集拟合权重；验证集做早停（挑最优轮次）；测试集只评分、绝不参与训练 |
+| **Expanding window（扩张窗口）** | 训练窗口起点固定、终点逐年后移（数据越用越多），区别于固定长度的滑动窗口 |
+| **Gap（隔离带）** | 训练/验证/测试之间空出的 22 个交易日，防止标签跨越边界造成信息泄漏 |
+| **Look-ahead bias（前视偏差）** | 不小心用到未来才可得的信息，会让回测虚高 |
+| **Survivorship bias（幸存者偏差）** | 只用"今天仍存活的股票"回测历史，系统性高估收益 |
+| **Point-in-time（时点成分）** | 用"当日真实"的指数成分股名单，而非今天的名单 |
+| **Horizon（预测期）** | 预测的持有期长度，本项目主标签 21 个交易日、辅助标签 5 个交易日 |
+| **Rank-gauss（秩高斯化）** | 把当日个股收益按排名换算成正态分布分数，剔除尺度与极端值影响，只保留截面相对强弱 |
+| **IC（Information Coefficient，信息系数）** | 预测打分与真实收益的截面相关系数，衡量"排序能力"，0.03 以上在日频已属可观 |
+| **ICIR（IC Information Ratio）** | 日均 IC ÷ IC 波动率，衡量排序能力的稳定性（类似 Sharpe 的思想） |
+| **t 值（t-statistic）** | 均值除以标准误，粗略判断 IC 是否显著不为 0（>2 通常认为显著） |
+| **OOS（Out-of-Sample，样本外）** | 训练时从未见过的数据上的表现，是唯一可信的绩效来源 |
+| **Ablation（消融实验）** | 逐项增删某个特征或模块，对比看它到底有没有贡献 |
+| **Baseline（基线）** | 不含待测改动的对照模型，本项目为纯量价 20+6 维 |
+| **Collinearity（共线性）** | 新特征与已有特征高度相关，导致边际信息几乎为零 |
+
+### 2. 模型与训练
+
+| 术语 | 中文释义 |
+| :--- | :--- |
+| **Transformer（变换器）** | 以自注意力（self-attention）为核心的神经网络结构 |
+| **Cross-sectional（横截面）** | 同一天把所有股票放在一起比较（而非只看单只股票的时间序列） |
+| **Patch / PatchTST（时间片）** | 把连续若干根 K 线拼成一个"词元"，缩短序列长度、提高计算效率 |
+| **Token / 词元** | 网络的最小输入单元；本项目 1 个词元 = `patch` 根 K 线的拼接 |
+| **d_model（隐层维度）** | 网络内部特征向量宽度，决定模型容量（`d=256` 即 256 维） |
+| **层数 `t_layers` / `x_layers`** | 时序编码层数 / 横截面注意力层数 |
+| **Head（注意力头）** | 多头注意力中的并行子空间数量 |
+| **Epoch（轮次）** | 把训练集完整过一遍算一个 epoch |
+| **Batch（批次）** | 一次前向/反向处理的样本量；本项目按"交易日"计（`batch_dates=64` 即一次 64 天 × 全池股票） |
+| **Seed（随机种子）** | 固定随机数生成器以保证可复现；多种子训练出的模型互相独立 |
+| **Ensemble（集成）** | 多个模型预测取平均（本项目对打分做截面标准化后平均），降低方差 |
+| **Early stopping（早停）** | 验证集指标连续若干轮不改善就停止训练，防止过拟合 |
+| **Gradient accumulation（梯度累积）** | 多步反向累积梯度后再更新一次，等效放大批次以绕开显存限制 |
+| **Gradient checkpointing（梯度检查点）** | 只存部分中间结果、反向时重算，用算力换显存 |
+| **bf16 / fp32（半精度 / 单精度浮点）** | bf16 显存与算力开销约为 fp32 一半，精度略低但训练足够 |
+| **SDPA / Flash Attention** | PyTorch 内置的高效注意力算子实现（显存占用随长度近似线性） |
+| **torch.compile（图编译）** | 把 Python 前向编译成融合内核，本项目在 5090 上提速约 30% |
+| **DataParallel（数据并行）** | 单进程把同一批数据切到多卡、各卡算完再汇总梯度 |
+| **FSDP FULL_SHARD（完全分片数据并行）** | 把参数、梯度、优化器状态全部切分到各卡，可训练单卡放不下的超大模型 |
+| **torchrun（多进程启动器）** | PyTorch 官方分布式启动命令，`--nproc_per_node=4` 表示起 4 个进程对应 4 张卡 |
+| **OOM（Out Of Memory，显存溢出）** | 显存不够报错，通常把 `--batch-dates` 减半即可 |
+
+### 3. 组合构建与绩效指标
+
+| 术语 | 中文释义 |
+| :--- | :--- |
+| **Top-K（前 K 名）** | 按模型打分取截面排名最靠前的 K 只股票等权持有 |
+| **Hold buffer（排名缓冲）** | 已持仓股票只要没跌出 `2×K` 名就继续持有（本项目 `hold_buffer=2`），压低换手 |
+| **Rebalance（调仓）** | 按固定周期（本项目 5 个交易日）重建目标持仓 |
+| **Turnover（换手率）** | 单日买卖名义金额占组合的比例，越高摩擦成本越大 |
+| **bps（Basis Point，基点）** | 万分之一，`10 bps = 0.10%`（本项目按单边费率、双边计入成本） |
+| **CAGR（复合年化增长率）** | 把总收益折算成每年平均复利增速 |
+| **Ann_Vol（年化波动率）** | 日收益标准差 × √252 |
+| **Sharpe（夏普比率）** | 超额收益 ÷ 波动率，衡量单位风险的收益 |
+| **Sortino（索提诺比率）** | 只把下行波动当风险（比 Sharpe 更贴近实际感受） |
+| **Calmar（卡玛比率）** | 年化收益 ÷ 最大回撤绝对值，衡量"回撤性价比" |
+| **MaxDD（Maximum Drawdown，最大回撤）** | 净值从历史最高点回落的最大幅度 |
+| **WinRate（胜率）** | 盈利日占比 |
+| **L/S（Long/Short，多空）** | 一部分资金做多、一部分做空；本项目空头硬上限 30%（70/30） |
+| **Exposure（敞口 / 仓位）** | 实际投入的资金比例，其余为现金 |
+
+### 4. 数据源、情绪与交易
+
+| 术语 | 中文释义 |
+| :--- | :--- |
+| **IBKR（Interactive Brokers，盈透证券）** | 本项目使用的券商，本地已有账户 |
+| **IB Gateway / TWS（盈透网关 / 交易工作站）** | 连接 IBKR 的客户端程序；模拟盘端口 `4002`（Gateway）/ `7497`（TWS），实盘 `4001`/`7496` |
+| **Paper trading（模拟盘）** | 用虚拟资金按真实行情撮合，用于验证策略 |
+| **Market / Limit order（市价单 / 限价单）** | 以对手价立即成交 / 指定价格挂单撮合 |
+| **Dry-run（空跑预览）** | 只打印调仓计划、不发真实订单（本项目默认行为） |
+| **Slippage（滑点）** | 理论与实际成交价的偏差，属于隐性成本 |
+| **DSA（Daily Stock Analysis，日频情绪分析）** | 开源情绪因子项目，本项目移植了其大盘"温度计"与个股量价情绪因子 |
+| **Market Light（大盘红绿灯）** | DSA 的大盘温度打分（0–100 分，≥60 绿灯、40–59 黄灯、<40 红灯） |
+| **LLM（Large Language Model，大语言模型）** | 本项目用本地 `qwen3.8` 给新闻打情绪分 |
+| **EMA（Exponential Moving Average，指数移动平均）** | 越近的数据权重越大的平滑方式，如 `news_sent_ema5` |
+| **F / M（特征维度）** | `F` = 每只股票的时序特征数，`M` = 当日市场级特征数；`off`=20+6、`dsa`=24+9、`news`=25+6、`all`=29+9 |
