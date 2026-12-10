@@ -13,7 +13,6 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -29,9 +28,6 @@ import torch  # noqa: E402
 
 from src.stock_former import SFConfig  # noqa: E402
 from src.stock_former import data as data_mod  # noqa: E402
-from src.stock_former.profiles import (  # noqa: E402
-    PROFILES, active_profile, apply_profile, detect_profile, profile_table,
-)
 
 
 def configure_cuda() -> None:
@@ -54,7 +50,6 @@ def require_gpu(cfg: SFConfig) -> None:
 
 def build_cfg(args) -> SFConfig:
     cfg = SFConfig()
-    sf_env = None
     try:
         from src.config.settings import get_config
         sf_env = getattr(get_config(), "stock_former", None)
@@ -63,13 +58,6 @@ def build_cfg(args) -> SFConfig:
             cfg.sentiment_mode = str(sf_env.sentiment_mode)
     except Exception:  # noqa: BLE001
         pass
-    # 硬件档位（profile）：命令行 --profile > .env 的 SF_PROFILE > 自动探测
-    prof_name = args.profile or str(getattr(sf_env, "profile", "") or "auto")
-    if prof_name == "auto" and args.device != "cuda":
-        prof_name = "cpu" if args.device == "cpu" else "small"
-    apply_profile(cfg, prof_name, device=args.device)
-    if args.no_data_parallel:
-        cfg.data_parallel = False
     if args.batch_dates:
         cfg.batch_dates = args.batch_dates
     if args.epochs:
@@ -126,12 +114,8 @@ def build_cfg(args) -> SFConfig:
         cfg.out_dir = args.out_dir
     if args.data_dir:
         cfg.data_dir = args.data_dir
-    if args.compile:
-        cfg.compile = True
-    if args.no_compile:
-        cfg.compile = False
-    if args.no_data_parallel:
-        cfg.data_parallel = False
+    cfg.device = args.device
+    cfg.compile = bool(args.compile)
     if args.quick:
         cfg.epochs = min(cfg.epochs, 2)
         cfg.ensemble = 1
@@ -205,9 +189,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="StockFormer GPU cross-sectional stock selector")
     ap.add_argument(
         "command",
-        nargs="?",
         choices=["prepare", "walkforward", "train", "signal", "rebacktest", "tune", "execute", "all"],
-        help="pipeline stage (omit only with --list-profiles)",
     )
     ap.add_argument("--rebuild", action="store_true", help="force rebuild panel.npz")
     ap.add_argument("--batch-dates", type=int)
@@ -230,15 +212,6 @@ def main() -> None:
         choices=["off", "dsa", "news", "all"],
         help="sentiment factor ablation switch: off (20+6 baseline) | dsa (F+4,M+3) | news (F+5) | all (F+9,M+3)",
     )
-    ap.add_argument(
-        "--profile",
-        choices=list(PROFILES.keys()) + ["auto"],
-        default=None,
-        help="hardware scaling preset: 5090 (32G) | pro5000 (72G) | h100 (4x80G, data parallel) | small | cpu | auto (detect)",
-    )
-    ap.add_argument("--list-profiles", action="store_true", help="print hardware profiles and exit")
-    ap.add_argument("--dry-config", action="store_true", help="print the resolved config (profile+overrides) and exit")
-    ap.add_argument("--no-data-parallel", action="store_true", help="disable multi-GPU DataParallel even if the profile enables it")
     ap.add_argument("--with-sentiment", action="store_true", help="enable sentiment factors (uses SF_SENTIMENT_MODE or dsa)")
     ap.add_argument("--no-sentiment", action="store_true", help="disable sentiment factors (20+6 baseline)")
     ap.add_argument("--with-news", action="store_true", help="alias for --sentiment all")
@@ -250,8 +223,7 @@ def main() -> None:
     ap.add_argument("--out-dir", help="override output directory")
     ap.add_argument("--data-dir", help="override data directory")
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--compile", action="store_true", help="force torch.compile on (profiles already decide a default)")
-    ap.add_argument("--no-compile", action="store_true", help="force torch.compile off")
+    ap.add_argument("--compile", action="store_true", help="torch.compile the model")
     ap.add_argument("--quick", action="store_true", help="smoke-test run (2 folds, 2 epochs, 1 seed)")
     # IBKR execution
     ap.add_argument("--ib-port", type=int, default=4002)
@@ -265,24 +237,7 @@ def main() -> None:
     ap.add_argument("--lookback-hours", type=int, default=72, help="news lookback hours for --pretrade-veto")
     args = ap.parse_args()
 
-    if args.list_profiles:
-        print(profile_table())
-        print(f"\n本机自动探测结果（detected）: {detect_profile()}")
-        return
-
-    if not args.command:
-        ap.error("the following arguments are required: command")
-
     cfg = build_cfg(args)
-
-    if args.dry_config:
-        keep = ["profile", "device", "d_model", "t_layers", "x_layers", "heads", "batch_dates",
-                "epochs", "ensemble", "compile", "data_parallel", "lookback", "horizon", "lr",
-                "top_k", "short_ratio", "short_k", "sentiment_mode", "use_sentiment_factors",
-                "out_dir", "test_years"]
-        print(json.dumps({k: getattr(cfg, k) for k in keep}, indent=2, ensure_ascii=False))
-        print(f"resolved sentiment: {cfg.effective_sentiment_mode()}")
-        return
 
     if args.command == "prepare":
         data_mod.build_panel(cfg)
@@ -305,13 +260,6 @@ def main() -> None:
         return
 
     require_gpu(cfg)
-    prof = active_profile(cfg)
-    print(
-        f"Profile: {prof.name} ({prof.label}) d_model={cfg.d_model} layers={cfg.t_layers}/{cfg.x_layers} "
-        f"heads={cfg.heads} batch_dates={cfg.batch_dates} epochs={cfg.epochs} ensemble={cfg.ensemble} "
-        f"compile={cfg.compile} data_parallel={cfg.data_parallel}",
-        flush=True,
-    )
     panel = data_mod.load_panel(cfg, rebuild=args.rebuild)
     print(
         f"Panel: D={len(panel['dates'])} ({panel['dates'][0]}..{panel['dates'][-1]}) "

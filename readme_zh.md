@@ -261,7 +261,25 @@ $PY scripts/build_news_sentiment_features.py --skip-fetch --skip-score
 | `--with-news` | 等价 `--sentiment all` |
 | `SF_USE_SENTIMENT_FACTORS` / `SF_SENTIMENT_MODE`（`.env`） | 全局默认开关；**命令行参数优先级更高**，会覆盖 `.env` |
 
-### 6. 一句话总结
+### 6. 一键生成四模式对比表（`scripts/compare_sentiment_modes.py`）
+
+四档模式各跑完 `walkforward` 后，用这个脚本把它们放在**同一把尺子**下比较：它不重新训练，只读各目录已保存的样本外打分 `oos_scores.npy`，再按完全相同的组合规则（Top-K、`2×K` 排名缓冲、5 日调仓、10 bps 双边费用、可选 70/30 多空）重算绩效，几秒出结果：
+
+```bash
+# 默认对比 off / dsa / news / all 四个标准目录，Top25 多头
+$PY scripts/compare_sentiment_modes.py --top-k 25
+
+# Top15 多头 + 70/30 多空（空头比例硬顶 30%）
+$PY scripts/compare_sentiment_modes.py --top-k 15 --short-ratio 0.3
+
+# 只比其中两档 / 自定义目录
+$PY scripts/compare_sentiment_modes.py --dir off=src/strategies/output/stock_former \
+    --dir dsa=src/strategies/output/stock_former_dsa
+```
+
+输出列包含：**截面预测力**（`IC_mean` 年均测试集 IC、`IC_t` 显著性 t 值、`IC_pos_years` IC 为正的年份数、`ICIR`）与**组合绩效**（`CAGR` 年化、`Sharpe`、`Sortino`、`MaxDD` 最大回撤、`Calmar`、`WinRate` 胜率、`Turnover` 日均换手），同时存一份 CSV 到 `data/stock_former/sentiment_ablation.csv`。
+
+### 7. 一句话总结
 
 - **比效果（训练 + 回测）**：`walkforward --sentiment <模式> --out-dir <不同输出目录>`
 - **出信号（推理）**：`signal --sentiment <与该模型训练时一致的模式> --out-dir <对应模型目录>`

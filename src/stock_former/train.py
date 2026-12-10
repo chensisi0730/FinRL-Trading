@@ -34,13 +34,9 @@ class GPUMonitor:
                "--format=csv,noheader,nounits"]
         while not self._stop.is_set():
             try:
-                lines = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout.strip().splitlines()
-                vals = [[float(v) for v in ln.split(",")] for ln in lines if ln.strip()]
-                if vals:  # 多卡时：利用率取均值、显存与功耗取总和
-                    u = sum(v[0] for v in vals) / len(vals)
-                    m = sum(v[1] for v in vals)
-                    p = sum(v[2] for v in vals)
-                    self.samples.append((u, m, p))
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout.strip().splitlines()[0]
+                u, m, p = (float(v) for v in out.split(","))
+                self.samples.append((u, m, p))
             except Exception:  # noqa: BLE001
                 pass
             self._stop.wait(self.interval)
@@ -114,36 +110,12 @@ def _build_model(cfg: SFConfig, gp: GPUPanel) -> StockFormer:
                        cfg.x_layers, cfg.heads, cfg.dropout).to(gp.device)
 
 
-_DP_NOTICE_SHOWN = False
-
-
-def _maybe_parallel(model, cfg: SFConfig):
-    """数据并行（``nn.DataParallel``，跨卡切分同一批样本）。
-
-    只在 profile 要求（``cfg.data_parallel``）且真的看到 ≥2 张卡时才包装；单卡时原样返回，
-    避免空包装带来的额外 Python 开销。注意 DataParallel 每次前向都会把参数广播到各卡，
-    因此与 ``torch.compile`` 不同时开启（见 ``train_one``）。
-    """
-    global _DP_NOTICE_SHOWN
-    if isinstance(model, torch.nn.DataParallel):
-        return model
-    n_gpu = torch.cuda.device_count()
-    if not getattr(cfg, "data_parallel", False) or n_gpu <= 1:
-        return model
-    if not _DP_NOTICE_SHOWN:
-        print(f"[dp] nn.DataParallel over {n_gpu} GPUs: batch_dates={cfg.batch_dates} "
-              f"-> ~{max(1, cfg.batch_dates // n_gpu)}/GPU (torch.compile disabled while DP is on)", flush=True)
-        _DP_NOTICE_SHOWN = True
-    return torch.nn.DataParallel(model)
-
-
 @torch.no_grad()
 def predict(models: List[StockFormer], gp: GPUPanel, idx: np.ndarray, cfg: SFConfig,
             batch: int = 128) -> np.ndarray:
     """Ensemble score [len(idx), N]; per-model scores z-scored cross-sectionally, NaN if ineligible."""
     out = np.full((len(idx), gp.N), np.nan, dtype=np.float32)
-    mdls = [_maybe_parallel(mdl, cfg) for mdl in models]
-    for mdl in mdls:
+    for mdl in models:
         mdl.eval()
     acc = torch.zeros(len(idx), gp.N, device=gp.device)
     tt = torch.as_tensor(idx, device=gp.device, dtype=torch.long)
@@ -153,7 +125,7 @@ def predict(models: List[StockFormer], gp: GPUPanel, idx: np.ndarray, cfg: SFCon
         m = gp.elig[t]
         mk = gp.market[t]
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gp.device.type == "cuda"):
-            for mdl in mdls:
+            for mdl in models:
                 s, _ = mdl(x, m, mk)
                 s = s.float().masked_fill(~m, float("nan"))
                 mu = torch.nanmean(s, dim=1, keepdim=True)
@@ -180,9 +152,7 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
               seed: int, log_prefix: str = "") -> Tuple[StockFormer, float, Dict[str, float]]:
     set_seed(seed)
     model = _build_model(cfg, gp)
-    fwd = _maybe_parallel(model, cfg)
-    if cfg.compile and not isinstance(fwd, torch.nn.DataParallel):
-        fwd = torch.compile(fwd)
+    fwd = torch.compile(model) if cfg.compile else model
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay,
                             betas=(0.9, 0.95), fused=gp.device.type == "cuda")
     B = cfg.batch_dates
@@ -534,8 +504,6 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
            "long_exposure": long_exp, "short_exposure": short_exp,
            "cash": round(max(0.0, 1.0 - (long_exp + short_exp)), 6),
            "model": "stock_former_v1", "sentiment_mode": cfg.effective_sentiment_mode(),
-           "profile": getattr(cfg, "profile", "auto"), "d_model": int(cfg.d_model),
-           "ensemble": int(cfg.ensemble),
            "n_features": int(panel["feats"].shape[2]), "n_market": int(panel["market"].shape[1]),
            "top_k": cfg.top_k,
            "scores_top": {tickers[j]: round(float(s[j]), 3) for j in np.argsort(-np.nan_to_num(s, nan=-9))[:40]},

@@ -48,9 +48,6 @@ class SFConfig:
     seed: int = 7
     device: str = "cuda"
     compile: bool = False
-    # ---------------------------------------------------- hardware scaling profile
-    profile: str = "auto"              # auto | 5090 | pro5000 | h100 | small | cpu (see profiles.py)
-    data_parallel: bool = False        # split each step over all visible GPUs (h100 profile turns this on)
 
     # -------------------------------------------------------------- portfolio
     top_k: int = 25

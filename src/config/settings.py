@@ -127,7 +127,6 @@ class StockFormerSettings(BaseSettings):
     """StockFormer ablation & sentiment factor switches (env: SF_*)."""
     use_sentiment_factors: bool = False
     sentiment_mode: str = "dsa"  # off | dsa | news | all
-    profile: str = "auto"        # auto | 5090 | pro5000 | h100 | small | cpu
 
     class Config:
         env_prefix = "SF_"
