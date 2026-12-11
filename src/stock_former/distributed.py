@@ -47,6 +47,16 @@ def init_distributed() -> Tuple[int, int, int]:
     if not is_torchrun():
         return 0, 0, 1
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    n_gpu = torch.cuda.device_count()
+    if local_rank >= n_gpu:
+        raise SystemExit(
+            f"[distributed] WORLD_SIZE={world_size}，但当前只有 {n_gpu} 张可见 GPU "
+            f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '(未设置)')})，"
+            f"local_rank={local_rank} 越界（invalid device ordinal）。\n"
+            f"  -> 暴露足够的卡：CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc_per_node=4 ...\n"
+            f"  -> 或按可见卡数启动：torchrun --nproc_per_node={max(n_gpu, 1)} ..."
+        )
     torch.cuda.set_device(local_rank)
     if not dist.is_initialized():
         dist.init_process_group(backend="nccl")

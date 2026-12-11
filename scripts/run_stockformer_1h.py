@@ -37,6 +37,12 @@ import torch  # noqa: E402
 from src.stock_former import SFConfig  # noqa: E402
 from src.stock_former import data_1h  # noqa: E402
 from src.stock_former.distributed import cleanup_distributed, is_torchrun, train_fsdp_final  # noqa: E402
+from src.stock_former.outdir import apply_date_tag, resolve_out_dir  # noqa: E402
+
+# 训练类命令：输出目录按日期命名，避免多次实验互相覆盖
+TRAIN_COMMANDS = {"walkforward", "train", "all"}
+# 推理 / 执行类命令：未显式给日期时自动定位最近一次训练目录
+INFER_COMMANDS = {"signal", "rebacktest", "execute"}
 
 
 def configure_cuda() -> None:
@@ -156,6 +162,14 @@ def main() -> None:
     ap.add_argument("--raw-1h-dir", help="1h source directory (default: data/top500_20y_1h)")
     ap.add_argument("--data-dir", help="override 1h panel cache dir (default: data/stock_former_1h)")
     ap.add_argument("--out-dir", help="override model output dir (default: src/strategies/output/stock_former_1h)")
+    ap.add_argument(
+        "--date-tag",
+        nargs="?",
+        const="",
+        default=None,
+        help="给 --out-dir 追加日期后缀（不带值=当天 YYYYMMDD，可传自定义标签）；"
+        "signal/rebacktest/execute 会自动定位最新日期目录",
+    )
     ap.add_argument("--start", help="earliest bar date YYYY-MM-DD (default: 2007-01-01)")
     ap.add_argument(
         "--hw",
@@ -211,6 +225,14 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = build_1h_cfg(args)
+
+    # 输出目录按日期命名（命名如 sf_1h_1b_20261211）
+    if args.command in TRAIN_COMMANDS and args.date_tag is not None:
+        cfg.out_dir = apply_date_tag(cfg.out_dir, args.date_tag or None)
+    elif args.command in INFER_COMMANDS:
+        cfg.out_dir = resolve_out_dir(cfg.out_dir)
+    if args.command in TRAIN_COMMANDS | INFER_COMMANDS:
+        print(f"Out-dir: {cfg.out_dir}", flush=True)
 
     if args.command == "prepare":
         data_1h.build_panel_1h(cfg)

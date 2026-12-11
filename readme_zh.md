@@ -4,6 +4,47 @@
 
 ---
 
+## 〇、Conda 环境创建（本机 H100 服务器）
+
+本机 Miniconda 路径为 `/home/dmin/miniconda3`（旧文档里的 `/home/css/miniconda3` 与 macOS 的 `/Users/css/miniconda3` 在本机不存在）。本项目统一使用独立的 `finrl` 环境：
+
+```bash
+# 1. 创建环境（Python 3.11，符合 setup.py 的 >=3.11 要求）
+source /home/dmin/miniconda3/etc/profile.d/conda.sh
+conda create -n finrl python=3.11 -y
+conda activate finrl
+
+# 2. 安装与驱动匹配的 PyTorch（本机驱动 580.196.07 / CUDA 13.0）
+#    官方源下载 nccl 极慢（约 0.2MB/s），改用清华镜像 + 复用系统已装的同版本二进制库：
+export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple "torch==2.13.0"  # 先装 CPU 版主包（仅作占位）
+SITE=$(python -c "import site; print(site.getsitepackages()[0])")
+cp -r /usr/local/lib/python3.10/dist-packages/nvidia "$SITE/"          # 复用 CUDA 运行时二进制（py3-none，与 Python 版本无关）
+cp -r /usr/local/lib/python3.10/dist-packages/triton "$SITE/"
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple --force-reinstall --no-deps \
+    /tmp/pip-unpack-*/torch-2.13.0+cu130-cp311-*.whl                    # 替换为 cu130 主包（若本地缓存已被清理，用官方源重下）
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple typing-extensions sympy networkx jinja2 fsspec filelock mpmath markupsafe
+
+# 3. 安装项目依赖（finnhub 已从 PyPI 下架且代码未引用，xgb 单独装避免拉 cu12 nccl）
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple --no-deps xgboost
+grep -vE "^(finnhub|xgboost|torch)" requirements.txt > /tmp/req.txt
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r /tmp/req.txt
+
+# 4. 以后所有脚本统一用这个解释器（替换旧文档中的 PY 变量）
+PY=/home/dmin/miniconda3/envs/finrl/bin/python
+$PY -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.device_count())"
+# 预期输出：2.13.0+cu130 True 8
+```
+
+> 说明 1：系统自带的 `/usr/bin/python3`（3.10）虽也装了 torch，但版本低于项目要求的 Python 3.11，且路径不稳定；建议始终用上面的 `finrl` 环境。  
+> 说明 2：本文档下方各章节中的 `PY=/home/css/miniconda3/bin/python3` 是 macOS 历史路径，在本机请统一改为 `PY=/home/dmin/miniconda3/envs/finrl/bin/python`。  
+> 说明 3：环境创建后已实测 `python scripts/run_stockformer_1h.py prepare` 成功（82.8 万根小时线 × 495 只股票，F=24 因子）。  
+> 说明 4（共享 GPU 集群注意）：本机 8 张 H100 常被 vLLM（大语言模型推理引擎）等其它进程占用（`nvidia-smi` 可查）。`--hw h100x4` 会用 `nn.DataParallel`（数据并行）复制模型到**所有可见 GPU**，若其中某张卡被占满就会 `CUDA out of memory`（显存不足）。训练前先 `nvidia-smi` 确认空闲卡，用 `CUDA_VISIBLE_DEVICES=0,1,2` 只暴露空闲卡再启动。  
+> 说明 5（`h100x4` 单卡显存不足的应对）：`h100x4` 的 `batch_dates=128` 是为 4 卡设计（DataParallel 每卡分到 32 个日期样本），若只暴露 3 张卡每卡分到约 43 个样本，训练激活值会逼近单卡 80 GiB 上限导致 OOM。解决：减小批量 `--batch-dates 64`，并加 `--checkpointing`（激活重计算，用时间换显存）与 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（减少显存碎片）。示例：`CUDA_VISIBLE_DEVICES=0,1,2 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/run_stockformer_1h.py train --hw h100x4 --sentiment dsa --batch-dates 64 --checkpointing`。  
+> 说明 6（训练能跑、验证才 OOM 的坑）：`--batch-dates 64` 时训练能正常走（4 卡 DataParallel 每卡分到 16 个样本），但每个 epoch 结束的验证 `_val_ic` → `predict` 是在**单卡（GPU 0）**上推理，且 `predict` 的默认推理块是 `batch_dates * 2`（=128），比训练每卡样本大 8 倍，导致验证阶段 `CUDA out of memory`。已修复：`src/stock_former/train.py` 的 `predict` 默认推理块从 `min(128, batch_dates*2)` 改为 `min(32, batch_dates)`，单卡推理用安全小块。
+
+---
+
 ## 一、IB 全自动定期买卖日常管理命令
 
 核心守护脚本：`scripts/ib_auto_trader.py`  
@@ -180,7 +221,7 @@ StockFormer（本项目横截面选股变换器神经网络）内置一个**情�
 此阶段的目的是**训练并验证不同特征组合的效果**。`--sentiment` 决定喂给神经网络的输入维度，**务必配合不同的 `--out-dir`（输出目录）隔离产物**，否则后跑的模式会覆盖先跑的模型与绩效表：
 
 ```bash
-PY=/home/css/miniconda3/bin/python3   # 本机路径；macOS 上请改成 /Users/css/miniconda3/bin/python3
+PY=/home/dmin/miniconda3/envs/finrl/bin/python   # 本机路径；macOS 上请改成 /Users/css/miniconda3/bin/python3
 
 # ① 纯量价基线（20+6）
 $PY scripts/run_stockformer.py walkforward --sentiment off  --out-dir src/strategies/output/stock_former
@@ -364,27 +405,60 @@ $PY scripts/compare_sentiment_modes.py --top-k 25 --short-ratio 0.3
 
 ### 1. 构建 1 小时线面板（新下载完 `data/top500_20y_1h/` 后执行一次）
 ```bash
-PY=/home/css/miniconda3/bin/python3
+PY=/home/dmin/miniconda3/envs/finrl/bin/python
 
 # 自动并发读取 data/top500_20y_1h/tickers/*_1h.csv，生成 data/stock_former_1h/panel_1h.npz
 $PY scripts/run_stockformer_1h.py prepare
 ```
 
 ### 2. 在三台不同电脑上启动小时线模型训练
+
+大模型训练动辄数小时到数十小时，**必须用 `nohup ... > 日志 2>&1 &` 挂到后台**：`nohup`（no hang up，忽略挂断信号）让进程不理会 SSH 断连 / 笔记本合盖时终端发来的 `SIGHUP`（挂断信号），否则网络抖一下训练就白跑。同时把标准输出与标准错误一起重定向到 `logs/` 下的日志文件，事后可直接喂给 `plot_train_curves.py` 画曲线。
+
 ```bash
+PY=/home/dmin/miniconda3/envs/finrl/bin/python
+mkdir -p logs
+
 # ① 在 RTX 5090 (32G) 或 PRO 5000 (72G) 上自动识别显卡做滚动回测 + 最终模型训练
-/home/css/miniconda3/bin/python3 scripts/run_stockformer_1h.py all --hw auto --sentiment dsa \
+nohup $PY scripts/run_stockformer_1h.py all --hw auto --sentiment dsa \
   --batch-dates 24 \
   --grad-accum 2 \
-  --checkpointing
-  
-# ② 在 4 卡 H100 (80G×4) 上单命令启动 202.8M 模型 4 卡并行训练
-$PY scripts/run_stockformer_1h.py all --hw h100x4 --sentiment dsa --out-dir src/strategies/output/sf_1h_h100
+  --checkpointing \
+  > logs/sf_1h_auto_$(date +%Y%m%d).log 2>&1 &
+echo $! > logs/sf_1h_auto.pid
 
-# ③ 在 4 卡 H100 (320G 总显存) 上用 FSDP（完全分片数据并行）训练 1.21B 或 10.09B（超百亿参数）大模型
-torchrun --nproc_per_node=4 scripts/run_stockformer_1h.py train --hw h100x4_1b --sentiment dsa --out-dir src/strategies/output/sf_1h_1b
-torchrun --nproc_per_node=4 scripts/run_stockformer_1h.py train --hw h100x4_10b --sentiment dsa --out-dir src/strategies/output/sf_1h_10b
+# ② 在 H100（本机当前空闲的是 0/1/2 三张，3~7 号被其它任务占满）上训练 202.8M 模型
+#    注意：--nproc-per-node 是 torchrun 的参数，单进程直接跑 $PY 时不存在这个参数
+CUDA_VISIBLE_DEVICES=0,1,2 nohup torchrun --nproc_per_node=3 scripts/run_stockformer_1h.py all --hw h100x4 --sentiment off --out-dir src/strategies/output/sf_1h_h100 --date-tag > logs/sf_1h_h100_$(date +%Y%m%d).log 2>&1 &
+echo $! > logs/sf_1h_h100.pid
+
+# ③ 在 H100 (80G×3 = 240G 总显存) 上用 FSDP（完全分片数据并行）训练 1.21B 或 10.09B（超百亿参数）大模型
+#    --date-tag：输出目录自动追加当天日期（如 sf_1h_1b_20261211），多次实验互不覆盖
+#    铁律：nproc_per_node = 尽量用满的卡数，且必须等于 CUDA_VISIBLE_DEVICES 里的卡数
+CUDA_VISIBLE_DEVICES=0,1,2 nohup torchrun --nproc_per_node=3 scripts/run_stockformer_1h.py train --hw h100x4_1b --sentiment dsa --out-dir src/strategies/output/sf_1h_1b --date-tag > logs/sf_1h_1b_dsa_$(date +%Y%m%d).log 2>&1 &
+echo $! > logs/sf_1h_1b_dsa.pid
+
+# 情绪因子消融对照（off = 只用 20 个价量特征，不含 DSA 情绪因子）
+CUDA_VISIBLE_DEVICES=0,1,2 nohup torchrun --nproc_per_node=3 scripts/run_stockformer_1h.py train --hw h100x4_1b --sentiment off --out-dir src/strategies/output/sf_1h_1b --date-tag > logs/sf_1h_1b_off_$(date +%Y%m%d).log 2>&1 &
+echo $! > logs/sf_1h_1b_off.pid
+
+# 超百亿参数（10.09B）：FSDP FULL_SHARD + 梯度检查点 + 极小单步批次
+CUDA_VISIBLE_DEVICES=0,1,2 nohup torchrun --nproc_per_node=3 scripts/run_stockformer_1h.py train --hw h100x4_10b --sentiment dsa --out-dir src/strategies/output/sf_1h_10b --date-tag > logs/sf_1h_10b_$(date +%Y%m%d).log 2>&1 &
+echo $! > logs/sf_1h_10b.pid
 ```
+
+后台任务管理：
+
+```bash
+tail -f logs/sf_1h_1b_dsa_20261211.log   # 实时看进度：loss / val IC / tok/s / 单卡峰值显存
+nvidia-smi                               # 另开窗口确认 GPU 利用率与功耗是否吃满（H100 应接近 700W）
+kill $(cat logs/sf_1h_1b_dsa.pid)        # 正常停止：torchrun 收到 SIGTERM 会连带收起各 rank 子进程
+pkill -f run_stockformer_1h              # 兜底清理（确认没有其它实验在跑再用）
+```
+
+> 若训练机还会被更强制的断开策略杀会话（如运维定时清理空闲终端），把 `nohup` 换成 `setsid nohup ...` 让进程脱离当前会话（session）即可；代价是 PID 文件里的号可能不是最终进程号，清理时改用 `pkill -f`。
+
+> **输出目录按日期命名**：`--date-tag` 不带值时追加当天日期 `_YYYYMMDD`（如 `sf_1h_1b_20261211`），也可传自定义标签（`--date-tag exp1` → `sf_1h_1b_exp1`），目录已带日期后缀时不重复追加；`signal` / `rebacktest` / `execute` 不用写日期，会自动定位同名目录下**最新**的日期目录。
 
 ### 3. 小时线多空信号推理与 IBKR（盈透证券）模拟盘执行（做空硬上限 3 成）
 ```bash
@@ -394,6 +468,56 @@ $PY scripts/run_stockformer_1h.py signal --sentiment dsa --short-ratio 0.30 --sh
 # 联动盘前大模型重大利空排雷 + IB 模拟盘（端口 4002）预览调仓单
 $PY scripts/run_stockformer_1h.py execute --pretrade-veto --allow-short --short-ratio 0.30 --dry-run --budget 100000 --ib-port 4002
 ```
+
+### 4. 训练曲线可视化（loss / val IC）
+
+`scripts/plot_train_curves.py` 直接解析训练日志里的 `loss ... val IC ...` 行（单卡 `[final s0] ep 01` 与 FSDP `[FSDP ep 01]` 两种格式都支持），输出双栏图：上栏 **Train loss（训练损失，越低越好）**，下栏 **Val IC（验证集信息系数，越高越好）**，并自动圈出每个种子（seed）的最优轮次（epoch）。
+
+```bash
+# 默认读 logs/sf_1h_train.log，输出同目录 sf_1h_train_curves.png
+$PY scripts/plot_train_curves.py
+
+# 指定日志与输出路径
+$PY scripts/plot_train_curves.py logs/sf_1h_train.log --out figs/sf_1h_curves.png
+
+# 多份日志叠加对比（例如不同 --hw 档位 / 不同情绪模式）
+$PY scripts/plot_train_curves.py logs/a.log logs/b.log --out figs/cmp.png
+```
+
+实测（`logs/sf_1h_train.log`，H100×4、`d=1024`、12+4 层、3 种子）：
+
+| 种子 | 训练轮次 | 最优 val IC | 最优轮次 | 末轮 loss |
+| :--- | ---: | ---: | ---: | ---: |
+| s0 | 8 | +0.0159 | 3 | +0.0687 |
+| s1 | 9 | +0.0224 | 4 | +0.0348 |
+| s2 | 8 | +0.0205 | 3 | +0.0258 |
+
+读图要点：loss 一路单调下降，但 val IC 在第 3~4 轮见顶后回落，属于典型的**过拟合（overfitting，训练集越学越好、验证集反而变差）**信号，说明早停（early stopping，验证指标连续若干轮不改善就停止）已按预期生效，也解释了小时线模型 `epochs` 不必设得很大。
+
+### 5. 日线（`1d`）与小时线（`1h`）是分离的吗？
+
+**结论：数据、面板、模型、信号、绩效五层完全分离，只有「模型结构 + 训练/回测/执行代码 + 成分股与基准数据」是共用的。**
+
+| 层次 | 日线 `1d` | 小时线 `1h` | 是否共用 |
+| :--- | :--- | :--- | :---: |
+| 原始数据 | `data/top500_20y_daily/top500_combined_20y_daily.csv` | `data/top500_20y_1h/tickers/*_1h.csv`（或汇总表） | 分离 |
+| 面板缓存 | `data/stock_former/panel.npz`（约 127 MB） | `data/stock_former_1h/panel_1h.npz`（约 240 MB） | 分离 |
+| 面板构建代码 | `src/stock_former/data.py` 的 `build_panel` | `src/stock_former/data_1h.py` 的 `build_panel_1h` | 分离 |
+| 模型权重 | `src/strategies/output/stock_former*/final_model.pt` | `src/strategies/output/stock_former_1h*/`、`sf_1h_*/` | 分离 |
+| 最新信号 | `data/stock_former/weights_latest.json` | `data/stock_former_1h/weights_latest.json` | 分离 |
+| 绩效表 | 各 `--out-dir` 下 | 各 `--out-dir` 下 | 分离 |
+| 时间尺度参数 | `horizon=21` 天、`aux_horizon=5`、`lookback=64`、`patch=4`、5 日调仓 | `horizon=35` 根（5 个交易日）、`aux_horizon=7`（1 日）、`lookback=224`、`patch=7`、7 根=1 日调仓 | 分离 |
+| 情绪模式 | `off` / `dsa` / `news` / `all`（`news` 需 `data/stock_former/news_features.npz`） | 仅 `off` / `dsa`（DSA 因子由小时面板在 GPU 现算） | 部分 |
+| 网络结构 | `src/stock_former/model.py` 的 `StockFormerNet` | 同一个类，仅超参不同 | **共用** |
+| 训练 / 回测 / 信号逻辑 | `src/stock_former/train.py`（`walk_forward` / `train_final` / `latest_signal`） | 同一套函数 | **共用** |
+| 分布式 / 下单执行 | `distributed.py`（FSDP）、`execute.py`（IBKR） | 同 | **共用** |
+| 成分股过滤 / 基准 | `data/sp500_historical_constituents.csv`、`data/rl_portfolio/prices.parquet`（SPY） | 同 | **共用** |
+
+实践含义：
+
+1. **两者不可混用**：日线模型只能吃日线面板（每样本 1 根日 K），小时线模型只能吃小时面板（每样本 7 根日内 K 线）。虽然 `dsa` 模式下两者股票特征数都是 `F=24`，但特征含义（日频 vs 小时频）与市场特征数（`M=9` vs `M=11`，小时线多了时钟特征）都不同，硬套会在 `embed`（输入层）维度不匹配处报错或得到无意义结果。
+2. **互不覆盖**：两个流水线默认目录不同，`prepare` 也不会互相重建面板；只有显式把 `--data-dir` / `--out-dir` 指到同一路径才会冲突（此时可用 `--date-tag` 再隔离一层）。
+3. **升级要注意双跑**：改了 `model.py` / `train.py` 的通用逻辑，日线与小时线模型都需要重新训练；只改 `data.py` 或 `data_1h.py` 则只影响对应周期。
 
 ---
 
@@ -409,6 +533,104 @@ $PY scripts/run_pretrade_risk_filter.py --allow-short --short-ratio 0.30 --short
 $PY scripts/run_pretrade_risk_filter.py --allow-short --short-ratio 0.30 --dsa-light-gate --dsa-no-chase-bias 10.0
 ```
 审查结果与四维信号归因报告默认落盘至 `data/stock_former/weights_vetoed_latest.json` 与 `data/stock_former/pretrade_veto_report.json`。
+
+---
+
+## 九、QA（常见问题问答）
+
+### Q1：IC 是什么？日志里的 `val IC` 怎么解读？
+
+**IC（Information Coefficient，信息系数）** 是量化选股里衡量「预测与真实结果相关性」的核心指标，一句话概括：**衡量模型打分"准不准"**。
+
+- 模型对每只股票输出一个分数（`score`，越高越看好）；
+- 真实结果是这些股票**未来一段时间的涨幅**（本项目标签 `y` = 未来收益的排序）；
+- IC 就是「模型分数」与「未来收益排名」之间的**皮尔逊相关系数（Pearson correlation）**，范围 `-1 ~ +1`：`+1` 完全正相关（预测完美）、`0` 无关（纯靠猜）、`-1` 完全负相关（反着做才对）。
+
+本项目标签是**未来收益的秩高斯化（rank-gaussianised forward return）**，不直接用涨幅绝对值，而是把「未来收益在同一天所有股票里的排名」转成标准正态分布（见 `src/stock_former/data.py` 的 `_rank_gauss`），所以本项目的 IC 具体指「模型分数」与「未来收益排名」的相关性。训练损失里 `-_masked_ic(...)` 的负号就是「最小化负 IC = 最大化 IC」。
+
+**`val IC` 经验参考值：**
+
+| IC 水平 | 含义 |
+|---|---|
+| 0.00 ~ 0.03 | 基本无效（噪声） |
+| 0.03 ~ 0.05 | 有微弱信号 |
+| 0.05 ~ 0.10 | 有意义的选股能力 |
+| > 0.10 | 较强信号 |
+
+补充：IC 是**截面（横截面，cross-sectional）相关性**，衡量「同一天里哪些股票相对更好」，决定的是**选股排序能力**，不是择时能力（判断整体涨跌）。
+
+**IC 与中长线选股：**
+
+IC 完全适用于中长线选股，关键在理解「IC 的预测周期由 `horizon`（标签的前向收益窗口）决定」。IC 只回答「选谁」，不回答「何时进出」——这个结论对中长线同样成立，甚至更重要。
+
+- `horizon` 决定 IC 的"评价周期"：现在日线 `horizon=21`（约 1 个月），衡量「打分 vs 未来 21 天收益排名」；做**中长线选股**就把 `horizon` 调到目标持有周期，如 `60`（季度）或 `120`（半年），调完后 IC 衡量的就是「打分 vs 未来 60/120 天收益排名」，照样是横截面排序指标，只是排序的评价周期变长。
+- 中长线选股的本质依然是「把未来半年涨幅靠前的挑出来」，这正是横截面 IC 最擅长度量的东西。
+
+中长线选股落地注意 4 点：
+
+1. **IC 绝对值整体偏低是正常的**：周期越长，未来收益越受宏观/行业/事件噪声干扰，可预测性下降。中长线 IC 到 `0.03~0.05` 已算不错，别拿短线的 `0.10` 去要求它。
+2. **有效样本变少、需更长回看**：`horizon=120` 每个样本要"看得见未来 120 天"，样本被截掉很多，`lookback`（回看窗口）也要相应加大，否则样本不足、易过拟合。
+3. **`rebalance_days`（再平衡/调仓周期）同步拉长**：中长线不该频繁调仓，否则信号与成本对不上，`horizon=60` 配合 `rebalance_days=60` 才自洽。
+4. **择时交给趋势闸门（trend gate）**：IC/打分负责「选股排序」，`trend_gate`（趋势闸门，SPY 相对 MA200 判牛熊）负责「整体该不该上仓位」，两者已解耦。中长线选股时择时更重要——熊市里再好的排序也扛不住系统性下跌。
+
+中长线调参示例（日线）：
+
+```bash
+python scripts/run_stockformer.py train --horizon 60 --lookback 126 --rebalance-days 60
+```
+
+### Q2：`signal` 报 `FileNotFoundError: final_model.pt`？
+
+`signal`（推理最新信号）需要先有训练好的模型，而 `final_model.pt` 只在训练完成后由 `train_final` 保存。执行顺序必须是：`prepare`（建面板）→ `train`/`all`（训练并保存模型）→ `signal`（加载模型推理）。缺了训练一步就会报文件不存在。
+
+### Q3：训练报 `CUDA out of memory` 怎么办？
+
+分两种情形，见第〇章说明 4/5/6：
+
+1. **显存被其它进程占满**：本机 8 张 H100 常被 vLLM（大语言模型推理引擎）等进程占用，`--hw h100x4` 的 `nn.DataParallel`（数据并行）会复制模型到所有可见 GPU，撞上被占满的卡就 OOM。先 `nvidia-smi` 确认空闲卡，用 `CUDA_VISIBLE_DEVICES=0,1,2,3` 只暴露空闲卡。
+2. **`batch_dates` 过大**：`h100x4` 的 `batch_dates=128` 按 4 卡设计，卡少时每卡样本变多。解决：`--batch-dates 64` + `--checkpointing`（激活重计算，用时间换显存）+ `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（减少碎片）。
+3. **训练能跑、验证才 OOM**：验证 `_val_ic` → `predict` 在单卡（GPU 0）推理，而 `predict` 默认推理块是 `batch_dates*2`（比训练每卡样本大数倍），导致验证阶段显存溢出。已修复：`src/stock_former/train.py` 的 `predict` 默认推理块改为 `min(32, batch_dates)`。
+
+### Q4：`h100x4` 的 `epochs` 是多少？能改吗？
+
+`h100x4` 的 1 小时线配置默认 `epochs=18`、`ensemble=3`（3 个种子）。要改可用 `--epochs 数字` 覆盖。注意有早停（early stopping）机制 `patience=5`：验证 IC 连续 5 个 epoch 不涨就提前停，实际跑的 epoch 可能少于设定值。
+
+### Q5：如何后台训练、避免误触 Ctrl+C 中断？
+
+前台跑一旦误按 `Ctrl+C`（`KeyboardInterrupt`）就前功尽弃。用 `nohup` 挂到日志（注意先 `mkdir -p logs`，否则日志重定向会因目录不存在而 `Exit 1`）：
+
+```bash
+cd /home/dmin/gen-ego-world/ib/FinRL-Trading
+mkdir -p logs
+source /home/dmin/miniconda3/etc/profile.d/conda.sh
+conda activate finrl
+nohup env CUDA_VISIBLE_DEVICES=0,1,2,3 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  python scripts/run_stockformer_1h.py train --hw h100x4 --sentiment dsa \
+  --out-dir src/strategies/output/sf_1h_h100 --date-tag --batch-dates 64 --checkpointing \
+  > logs/sf_1h_train.log 2>&1 &
+tail -f logs/sf_1h_train.log   # 实时看进度
+```
+
+### Q6：`torch.AcceleratorError: CUDA error: invalid device ordinal`？
+
+典型触发：显式限制了可见卡数，却仍按 4 个进程启动：
+
+```bash
+# ✗ 只暴露 3 张卡，却让 torchrun 起 4 个进程
+CUDA_VISIBLE_DEVICES=0,1,2 torchrun --nproc_per_node=4 scripts/run_stockformer_1h.py train --hw h100x4_1b ...
+```
+
+`torchrun` 会给每个进程分配 `LOCAL_RANK=0..3`，而 `torch.cuda.set_device(3)` 在只有 3 张可见卡（编号 0/1/2）时就越界，报 `invalid device ordinal`。两种正确写法：
+
+```bash
+# ① 暴露 4 张卡
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc_per_node=4 scripts/run_stockformer_1h.py train --hw h100x4_1b --sentiment dsa --out-dir src/strategies/output/sf_1h_1b --date-tag
+
+# ② 只用 3 张卡（FSDP FULL_SHARD 会把参数/梯度/优化器状态分片，1.21B 在 3×80G 上仍可训练）
+CUDA_VISIBLE_DEVICES=0,1,2 torchrun --nproc_per_node=3 scripts/run_stockformer_1h.py train --hw h100x4_1b --sentiment dsa --out-dir src/strategies/output/sf_1h_1b --date-tag
+```
+
+**铁律：`--nproc_per_node` 必须等于 `CUDA_VISIBLE_DEVICES` 里的卡数。** 现在 `init_distributed()` 会先做这项校验，直接打印上面两条修正命令，而不是只抛底层 `AcceleratorError`（显存仍不够时再减 `--batch-dates`）。
 
 ---
 

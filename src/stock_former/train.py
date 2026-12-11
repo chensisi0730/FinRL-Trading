@@ -118,7 +118,10 @@ def predict(models: List[StockFormer], gp: GPUPanel, idx: np.ndarray, cfg: SFCon
             batch: Optional[int] = None) -> np.ndarray:
     """Ensemble score [len(idx), N]; per-model scores z-scored cross-sectionally, NaN if ineligible."""
     if batch is None:
-        batch = min(128, max(4, int(cfg.batch_dates) * 2))
+        # predict 是单卡 no_grad 推理：验证(_val_ic)/样本外回测时拿到的是原始 model（非 DataParallel），
+        # 整块在单卡上跑。若沿用 batch_dates*2（如 64*2=128）会在大模型(h100x4 d=1024)上 OOM——
+        # 训练时 DataParallel 每卡只分到 batch_dates/N 个样本，单卡推理必须用同样量级的小块。
+        batch = min(32, max(4, int(cfg.batch_dates)))
     out = np.full((len(idx), gp.N), np.nan, dtype=np.float32)
     for mdl in models:
         mdl.eval()

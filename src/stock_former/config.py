@@ -203,7 +203,7 @@ def detect_hw_profile() -> str:
             return "5090"
         n_gpus = torch.cuda.device_count()
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (2**30)
-        if n_gpus >= 4 and vram_gb >= 60:
+        if n_gpus >= 2 and vram_gb >= 73:
             return "h100x4"
         if vram_gb >= 55:
             return "pro5000"
@@ -301,6 +301,37 @@ class SFConfig:
         for k, v in table[resolved].items():
             setattr(self, k, v)
         self.hw_profile = resolved
+        self._scale_batch_for_gpu_count()
+        return self
+
+    def _scale_batch_for_gpu_count(self) -> "SFConfig":
+        """多卡 DataParallel 时按实际可见卡数等比缩放 batch_dates，保持每卡样本数与 4 卡设计一致。
+
+        h100x4 档的 batch_dates 按 4 卡设计（每卡 batch_dates/4 个样本）。若只暴露 2~3 张卡而沿用
+        原值，每卡样本数翻倍会撑爆显存（DataParallel 主卡尤其明显）。这里以 4 卡为基准等比缩减，
+        保证 2 卡 -> 64、3 卡 -> 96，与 4 卡每卡 32 样本一致。显式 --batch-dates 与 auto_fit_free_vram
+        仍可在其后覆盖。
+        """
+        if not self.multi_gpu or self.use_fsdp or self.device != "cuda":
+            return self
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return self
+            n = torch.cuda.device_count()
+            design_cards = 4
+            if n < design_cards and self.batch_dates > 0:
+                scaled = max(2, round(self.batch_dates * n / design_cards))
+                if scaled < self.batch_dates:
+                    print(
+                        f"[batch-guard] {n} 卡可见（{design_cards} 卡设计档 h100x4），"
+                        f"batch_dates {self.batch_dates} -> {scaled}（每卡样本数保持一致）",
+                        flush=True,
+                    )
+                    self.batch_dates = scaled
+        except Exception:  # noqa: BLE001
+            pass
         return self
 
     @classmethod
