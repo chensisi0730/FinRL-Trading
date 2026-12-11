@@ -305,13 +305,21 @@ class SFConfig:
         return self
 
     def _scale_batch_for_gpu_count(self) -> "SFConfig":
-        """多卡 DataParallel 时按实际可见卡数等比缩放 batch_dates，保持每卡样本数与 4 卡设计一致。
+        """把 DataParallel 档位（multi_gpu=True）的 batch_dates 缩放到安全的每卡样本数。
 
-        h100x4 档的 batch_dates 按 4 卡设计（每卡 batch_dates/4 个样本）。若只暴露 2~3 张卡而沿用
-        原值，每卡样本数翻倍会撑爆显存（DataParallel 主卡尤其明显）。这里以 4 卡为基准等比缩减，
-        保证 2 卡 -> 64、3 卡 -> 96，与 4 卡每卡 32 样本一致。显式 --batch-dates 与 auto_fit_free_vram
-        仍可在其后覆盖。
+        分两种启动方式处理，因为两者的 ``batch_dates`` 语义不同：
+
+        1. 单进程 DataParallel（``WORLD_SIZE=1``）：``batch_dates`` 是「总批」，nn.DataParallel 会
+           把它均分到各卡。按可见卡数等比缩放，保证每卡样本数与 4 卡设计一致（4 卡->128、
+           3 卡->96、2 卡->64，即每卡 32）。
+        2. torchrun 多进程 FSDP（``WORLD_SIZE>1``）：``batch_dates`` 是「每卡 micro-batch」，每个
+           rank 都吃满整份。若沿用 128 会直接 OOM（每 rank 都要存 128×N 股票的激活），因此缩到
+           设计甜区 ``batch_dates // design_cards``（128 -> 32）。
+
+        显式 ``--batch-dates`` 与 ``auto_fit_free_vram`` 仍可在其后覆盖。
         """
+        import os
+
         if not self.multi_gpu or self.use_fsdp or self.device != "cuda":
             return self
         try:
@@ -319,8 +327,20 @@ class SFConfig:
 
             if not torch.cuda.is_available():
                 return self
-            n = torch.cuda.device_count()
             design_cards = 4
+            world_size = int(os.environ.get("WORLD_SIZE", "1"))
+            if world_size > 1:
+                # torchrun 多进程：batch_dates 是每卡 micro-batch，按设计甜区缩小避免 OOM
+                per_gpu = max(2, self.batch_dates // design_cards)
+                if per_gpu < self.batch_dates:
+                    print(
+                        f"[batch-guard] torchrun(world_size={world_size})：batch_dates "
+                        f"{self.batch_dates} -> {per_gpu}（每卡 micro-batch，避免 OOM）",
+                        flush=True,
+                    )
+                    self.batch_dates = per_gpu
+                return self
+            n = torch.cuda.device_count()
             if n < design_cards and self.batch_dates > 0:
                 scaled = max(2, round(self.batch_dates * n / design_cards))
                 if scaled < self.batch_dates:

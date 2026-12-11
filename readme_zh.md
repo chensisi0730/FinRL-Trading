@@ -427,9 +427,10 @@ nohup $PY scripts/run_stockformer_1h.py all --hw auto --sentiment dsa \
   > logs/sf_1h_auto_$(date +%Y%m%d).log 2>&1 &
 echo $! > logs/sf_1h_auto.pid
 
-# ② 在 H100（本机当前空闲的是 0/1/2 三张，3~7 号被其它任务占满）上训练 202.8M 模型
-#    注意：--nproc-per-node 是 torchrun 的参数，单进程直接跑 $PY 时不存在这个参数
-CUDA_VISIBLE_DEVICES=0,1,2 nohup torchrun --nproc_per_node=3 scripts/run_stockformer_1h.py all --hw h100x4 --sentiment off --out-dir src/strategies/output/sf_1h_h100 --date-tag > logs/sf_1h_h100_$(date +%Y%m%d).log 2>&1 &
+# ② 在 H100 上训练 202.8M 模型（--hw h100x4 是「单进程 DataParallel」档，直接 $PY 跑，别配 torchrun）
+#    batch_dates=128 是「总批」语义，脚本会自动按可见卡数缩到 96（3 卡时每卡 32 个样本）
+#    必须加 --checkpointing（梯度检查点）：202M 的截面注意力激活很大，不开会 OOM（实测主卡 79G 溢出）
+CUDA_VISIBLE_DEVICES=0,1,2 nohup $PY scripts/run_stockformer_1h.py train --hw h100x4 --sentiment off --checkpointing --out-dir src/strategies/output/sf_1h_h100 --date-tag > logs/sf_1h_h100_$(date +%Y%m%d).log 2>&1 &
 echo $! > logs/sf_1h_h100.pid
 
 # ③ 在 H100 (80G×3 = 240G 总显存) 上用 FSDP（完全分片数据并行）训练 1.21B 或 10.09B（超百亿参数）大模型
@@ -494,7 +495,29 @@ $PY scripts/plot_train_curves.py logs/a.log logs/b.log --out figs/cmp.png
 
 读图要点：loss 一路单调下降，但 val IC 在第 3~4 轮见顶后回落，属于典型的**过拟合（overfitting，训练集越学越好、验证集反而变差）**信号，说明早停（early stopping，验证指标连续若干轮不改善就停止）已按预期生效，也解释了小时线模型 `epochs` 不必设得很大。
 
-### 5. 日线（`1d`）与小时线（`1h`）是分离的吗？
+### 5. 1.21B FSDP 实测记录
+
+2026-12-11 首次在 3 卡 H100 上跑通 FSDP FULL_SHARD + 梯度检查点（日志 `logs/sf_1h_1b_dsa_20261211.log`，档位 `--hw h100x4_1b`，`d=2048`、20+4 层、`lookback=224`、`patch=7`）：
+
+| 指标 | 数值 |
+| :--- | :--- |
+| 参数量 | 1,213,245,442（1.21B） |
+| 有效批大小 | `eff_B = batch_dates 16 × world_size 3 × grad_accum 2 = 96` 个时间步 |
+| 吞吐 | 0.18M tok/s |
+| 单卡峰值显存 | 50.7 GiB / 79.2 GiB |
+| 实际轮次 | 6 / 14（第 6 轮触发早停 `patience=5`） |
+| 最优 val IC | **+0.0224，出现在第 1 轮** |
+| 耗时 | 约 60 分钟 |
+| 产物 | `final_model.pt`，4.85 GB |
+
+两个必须知道的现象：
+
+1. **最优轮次落在第 1 轮**：`ep01 IC=0.0224` 之后 ep02~ep06 全部更低（0.0054 / 0.0162 / 0.0164 / 0.0120 / 0.0183），而训练 loss 从 `+0.3515` 一路降到 `-0.1922`。训练集充分拟合、验证集零增益，属于「过拟合 + 模型容量相对样本量过大」的组合信号——495 只股票 × 6284 个训练时间步，摊到 1.21B 参数明显偏少，`d=2048` 的容量冗余。要改善优先降学习率（`--lr 2e-5`，默认 `8e-5`）并提高 `weight_decay`，其次才是加长历史；单纯加大 `--epochs` 没有意义，早停会先停。
+2. **落盘阶段出现过一次 OOM 告警**：`[rank2] ... trying to allocate 8564768768 bytes (free: 6141050880)`，发生在 rank-0 汇总全量 `state_dict` 的 all-gather 阶段；靠 `FullStateDictConfig(offload_to_cpu=True, rank0_only=True)` + `limit_all_gathers=True` 重试后仍成功保存。可暂不处理，但保存期间不要并行跑其它吃显存的任务。
+
+> **推理必须带 `--hw h100x4_1b`**：`load_final()` 用 checkpoint 里存的 `config` 还原网络结构（不受命令行影响），但 `lookback=224` 的滑窗切片取自命令行 `cfg`，档位填错会形状不匹配。`--hw` 里的 `x4` 只是档位代号，3 卡同样适用。
+
+### 6. 日线（`1d`）与小时线（`1h`）是分离的吗？
 
 **结论：数据、面板、模型、信号、绩效五层完全分离，只有「模型结构 + 训练/回测/执行代码 + 成分股与基准数据」是共用的。**
 
