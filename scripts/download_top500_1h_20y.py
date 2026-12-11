@@ -13,7 +13,7 @@ import argparse
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import pandas as pd
 import yfinance as yf
@@ -26,6 +26,7 @@ OLD_200_DIR = PROJECT_ROOT / "data" / "top200_1h" / "tickers"
 OUT_DIR = PROJECT_ROOT / "data" / "top500_20y_1h"
 TICKERS_DIR = OUT_DIR / "tickers"
 COMBINED_PATH = OUT_DIR / "top500_combined_1h_20y.csv"
+SKIP_PATH = OUT_DIR / "skip_no_earlier.txt"  # 上市晚、确认补不到更早数据的标的
 
 TARGET_START_DATE = "2006-12-09"
 
@@ -95,6 +96,16 @@ def run_phase1(df_meta: pd.DataFrame):
     print("Phase 1 完成！")
 
 
+def effective_pace(base: float) -> float:
+    """美东开盘后 2 小时内数据农场最拥堵，节流自动降到 10 秒，其余时段用基础值。"""
+    et = pd.Timestamp.now(tz="UTC").tz_convert("US/Eastern")
+    if et.weekday() < 5:
+        open_t = et.normalize() + pd.Timedelta(hours=9, minutes=30)
+        if open_t <= et < open_t + pd.Timedelta(hours=2):
+            return max(base, 10.0)
+    return base
+
+
 def fetch_ib_1h_before(ib: IB, ticker: str, before_dt_str: str, target_start: str, pace_sleep: float) -> pd.DataFrame:
     contract = Stock(to_ib_symbol(ticker), "SMART", "USD")
     try:
@@ -119,23 +130,23 @@ def fetch_ib_1h_before(ib: IB, ticker: str, before_dt_str: str, target_start: st
                 bars = ib.reqHistoricalData(
                     contract,
                     endDateTime=end_str,
-                    durationStr="1 Y",
+                    durationStr="2 Y",
                     barSizeSetting="1 hour",
                     whatToShow="TRADES",
                     useRTH=True,
                     formatDate=1,
-                    timeout=25,
+                    timeout=60,
                 )
                 break
             except Exception:
                 time.sleep(10.0)
-        time.sleep(pace_sleep)
+        time.sleep(effective_pace(pace_sleep))
 
         if not bars:
             empty_streak += 1
-            if empty_streak >= 2:
+            if empty_streak >= 3:
                 break
-            end_dt = end_dt - pd.DateOffset(years=1)
+            end_dt = end_dt - pd.DateOffset(years=2)
             continue
 
         empty_streak = 0
@@ -174,11 +185,52 @@ def fetch_ib_1h_before(ib: IB, ticker: str, before_dt_str: str, target_start: st
     return df.drop_duplicates(subset=["datetime"]).sort_values("datetime").reset_index(drop=True)
 
 
+def connect_ib_readonly(ib: IB, ib_port: int, client_id: int = 77):
+    for attempt in range(5):
+        try:
+            if ib.isConnected():
+                ib.disconnect()
+            ib.connect("127.0.0.1", ib_port, clientId=client_id, timeout=30, readonly=True)
+            return
+        except Exception as exc:
+            print(f"IB 连接失败 (第{attempt+1}次): {exc}，5秒后重试...")
+            time.sleep(5.0)
+    raise RuntimeError("连续 5 次连接 IB Gateway 失败")
+
+
+def mark_skip(ticker: str):
+    with SKIP_PATH.open("a") as f:
+        f.write(f"{ticker}\n")
+
+
+def get_head_date(ib: IB, ticker: str) -> Optional[str]:
+    """查询 IB 提供的最早可用 K 线日期（YYYY-MM-DD），失败返回 None。"""
+    contract = Stock(to_ib_symbol(ticker), "SMART", "USD")
+    try:
+        qualified = ib.qualifyContracts(contract)
+        if qualified:
+            contract = qualified[0]
+    except Exception:
+        return None
+    for _ in range(2):
+        try:
+            ts = ib.reqHeadTimeStamp(contract, whatToShow="TRADES", useRTH=True, formatDate=2)
+            if ts:
+                return str(pd.Timestamp(ts))[:10]
+        except Exception:
+            time.sleep(5.0)
+    return None
+
+
 def run_phase2(df_meta: pd.DataFrame, ib_port: int, pace_sleep: float):
     print(f"\n=== Phase 2: 通过 IB Gateway (127.0.0.1:{ib_port}) 补齐前 500 股票 20 年 (2006-12-09~) 1h 数据 ===")
     ib = IB()
-    ib.connect("127.0.0.1", ib_port, clientId=77, timeout=20)
+    connect_ib_readonly(ib, ib_port, client_id=77)
     print(f"IB 连接成功！账户: {ib.managedAccounts()}")
+
+    skipped_late = set()
+    if SKIP_PATH.exists():
+        skipped_late = {ln.strip() for ln in SKIP_PATH.read_text().splitlines() if ln.strip()}
 
     try:
         tickers = df_meta["ticker"].tolist()
@@ -191,7 +243,17 @@ def run_phase2(df_meta: pd.DataFrame, ib_port: int, pace_sleep: float):
                 print(f"  [{idx}/500] {ticker}: 已覆盖至 {earliest_1h} ({len(df_existing)} 行), 跳过")
                 continue
 
+            if ticker in skipped_late:
+                print(f"  [{idx}/500] {ticker}: 上市晚无可补数据，已记录跳过 (最早 {earliest_1h})")
+                continue
+
             print(f"  [{idx}/500] {ticker}: 从 {earliest_1h} 向前补齐至 {TARGET_START_DATE} ...", end="", flush=True)
+            if idx > 1 and idx % 10 == 0:
+                print(" [定期重连]", end="", flush=True)
+                connect_ib_readonly(ib, ib_port, client_id=77)
+            if not ib.isConnected():
+                print(" [IB断线重连中]", end="", flush=True)
+                connect_ib_readonly(ib, ib_port, client_id=77)
             df_back = fetch_ib_1h_before(ib, ticker, f"{earliest_1h} 00:00:00", TARGET_START_DATE, pace_sleep)
             if not df_back.empty:
                 df_merged = pd.concat([df_back, df_existing], ignore_index=True)
@@ -199,7 +261,13 @@ def run_phase2(df_meta: pd.DataFrame, ib_port: int, pace_sleep: float):
                 df_merged.to_csv(h1_path, index=False)
                 print(f" 完成 (+{len(df_back)} 行, 共 {len(df_merged)} 行, {df_merged['datetime'].iloc[0][:10]} ~ {df_merged['datetime'].iloc[-1][:10]})")
             else:
-                print(" 未获取到更早数据")
+                # 用 IB 的最早可用时间二次确认，避免把网络瞬时无数据误判为“上市晚”
+                head = get_head_date(ib, ticker)
+                if head and head > "2007-02-01":
+                    mark_skip(ticker)
+                    print(f" 未获取到更早数据（IB 最早仅 {head}，已记录跳过）")
+                else:
+                    print(" 未获取到更早数据")
     finally:
         if ib.isConnected():
             ib.disconnect()
