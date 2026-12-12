@@ -168,6 +168,18 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
    ```bash
    /Users/css/miniconda3/bin/python3 scripts/backfill_1h_from_ib.py
    ```
+4. **下载前 500 市值股票 20 年 1 小时线（`scripts/download_top500_1h_20y.py`）**
+   ```bash
+   bash scripts/run_download_watchdog.sh                                            # 看门狗守护下载，卡死自动重启
+   pkill -f run_download_watchdog.sh; sleep 1; pkill -f download_top500_1h_20y.py   # 彻底停止（必须先停看门狗）
+   cat data/top500_20y_1h/progress_state.json                                       # 查看断点与失败记忆
+   ```
+   - **断点续跑 + 卡死记忆**：进度写入 `data/top500_20y_1h/progress_state.json`，含 `last_index`（已处理到的下标）、`inflight`（处理中的标的）、`fail`（累计失败次数）。进程被看门狗杀掉时 `inflight` 不清空，下次启动即刻归因为该标的失败，斩断“同一只股票反复卡死”的死循环；累计失败达 2 次本轮直接跳过。**删掉该文件即可重置全部记忆。** 注意 `last_index` 在“回补前面的缺口”时会回退，**判断真实进度请扫描 `tickers/*_1h.csv` 的最早日期，不要只看 `last_index`**。
+   - **IP 会话冲突**：日志出现 `Trading TWS session is connected from a different IP address` 时，所有历史数据请求会返回空，标的会被误记为失败。此错误源于同一账户在别处建立了 TWS 会话（手机 App、另一台电脑、代理切换出口 IP），需强杀 4002 端口占用进程后由 IBC 重新登录；恢复后应清空 `fail` 中的误判项，避免它们二次失败被永久跳过。
+   - **交易所回退**：SMART 路由按当前 `primaryExchange` 查历史数据，交易所变更过的老股票（如 MAR 从 NYSE 转 NASDAQ）只能拿到近年数据。现按 `SMART → NYSE → NASDAQ` 依次尝试，数据不足 500 根就换下一个。
+   - **看门狗阈值**：`STALL_SECONDS=600`（10 分钟无产出即杀掉重启）；`START_GRACE=900` 让启动后前 15 分钟不判定，避免首只预热被误杀。产出计数同时认可“完成”与“未获取到更早数据”，防止连续失败被误判为卡死。
+   - **单只时间预算**：`MAX_SECONDS_PER_TICKER=480`（8 分钟），跨交易所共享，超限即带已有数据落盘；配套 `REQ_TIMEOUT=30`、`REQ_ATTEMPTS=1`、`MAX_EMPTY_STREAK=2`，把单只最坏耗时从 21 分钟压到 8 分钟。
+   - **IBC 无人值守登录**：Gateway 被杀后，原 `open -a` + osascript 在脱离终端的后台会话里拿不到 GUI 权限，会反复失败并卡等人手登录。已安装 IBC 3.24.2 到 `~/ibc`，复用 Gateway 自带 JRE（符号链接 `~/ibc/jre` 规避路径中的空格），登录配置在 `~/ibc/config.ini`（凭据读自 `~/ibgateway_login.json`，paper 模式，端口 4002，2FA 无限等待）。`scripts/ensure_ib_gateway.sh` 现优先调用 `~/ibc/gatewaystartmacos.sh`，失败才回退旧 GUI 方式。**登录成败以 API 真实连通（能连上并返回账户）为判据，而不是端口监听**——Gateway 卡在登录界面时 4002 照样监听，只等端口会误判为成功；杀网关必须按 4002 端口占用者定位 PID，`pgrep -f "IB Gateway 10.51.app"` 匹配不到实际的 java 进程，会导致旧进程一直占端口、IBC 报 `process is already running` 的死锁。实测杀掉 Gateway 后约 51 秒自动完成重启与登录。
 
 ---
 

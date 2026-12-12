@@ -7,11 +7,11 @@ cd "$(dirname "$0")/.." || exit 1
 PY=/Users/css/miniconda3/bin/python3
 LOG=logs/top500_1h_download.log
 CHECK_INTERVAL=60     # 每 60 秒检查一次
-STALL_SECONDS=1200    # 20 分钟没有任何“完成”判定为卡住
-START_GRACE=900       # 每次启动后 15 分钟内不做卡住判定（首只可能较慢）
+STALL_SECONDS=600     # 10 分钟没有任何“完成”判定为卡住（单只正常约 6 分钟）
+START_GRACE=900       # 每次启动后 15 分钟内不做卡住判定（首只含连接预热，留足余量）
 MAX_STALL=3           # 连续 3 次重启都没产出，认为网关僵死
 
-count_done() { grep -c " 完成 (+" "$LOG" 2>/dev/null || true; }
+count_done() { grep -cE " 完成 \(\+|未获取到更早数据" "$LOG" 2>/dev/null || true; }
 
 wait_gateway() {
   # 先尝试自动重启+登录网关；失败则等人工登录
