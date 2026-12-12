@@ -9,7 +9,9 @@
 #   ./scripts/sync_to_server.sh --delete        # 删除远端多余文件（危险，默认关闭）
 # 环境变量：HOST / SSH_USER / REMOTE_DIR / SSH_PORT 可覆盖默认值
 
-# cd data/ && ./scripts/sync_to_server.sh --only top500_20y_1h
+#  事例: 
+# ./scripts/sync_to_server.sh --only data/top500_20y_daily 
+# ./scripts/sync_to_server.sh --only data/top500_20y_1h
 set -euo pipefail
 
 HOST="${HOST:-172.16.200.184}"

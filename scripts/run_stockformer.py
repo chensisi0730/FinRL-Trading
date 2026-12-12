@@ -146,6 +146,7 @@ def build_cfg(args) -> SFConfig:
         cfg.test_years = [2025, 2026]
         cfg.patience = 2
         cfg.warmup_steps = 10
+    cfg.deterministic = bool(args.deterministic)
     return cfg
 
 
@@ -264,6 +265,11 @@ def main() -> None:
     ap.add_argument("--no-multi-gpu", action="store_true", help="disable DataParallel even if profile enables it")
     ap.add_argument("--compile", action="store_true", help="torch.compile the model")
     ap.add_argument("--no-compile", action="store_true", help="disable torch.compile")
+    ap.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="force deterministic CUDA kernels for run-to-run reproducibility (slower; pair with --no-compile)",
+    )
     ap.add_argument("--quick", action="store_true", help="smoke-test run (2 folds, 2 epochs, 1 seed)")
     # IBKR execution
     ap.add_argument("--ib-port", type=int, default=4002)
@@ -308,6 +314,15 @@ def main() -> None:
         return
 
     require_gpu(cfg)
+    if args.deterministic:
+        from src.stock_former.determinism import enable_determinism
+
+        enable_determinism()
+        if cfg.compile:
+            print(
+                "[determinism] torch.compile 仍在开启：融合内核不保证逐位一致，严格复现请追加 --no-compile",
+                flush=True,
+            )
     if not args.batch_dates:
         cfg.auto_fit_free_vram()
     panel = data_mod.load_panel(cfg, rebuild=args.rebuild)

@@ -87,6 +87,8 @@ $PY scripts/run_stockformer.py execute --dry-run --budget 100000 --ib-port 4002
 
 - **硬件吃满实测**：面板常驻显存 + `batch_dates=64`（单步 ~54 万 Token）+ bf16 + Flash SDPA + `torch.compile`，稳态吞吐 **3.55M tok/s**，GPU 利用率 **100%**，功耗均值 **533 W**（峰值 **564 W**），总显存峰值 **30.8 GiB / 32 GiB**。
 - **样本外 2015–2026（扣 10bps 成本，当日标普 500 历史成分过滤）**：Top-25 年化 **21.46%**（Sharpe **0.94**），Top-15 年化 **25.45%**（Sharpe **1.05**），显著跑赢同规则 12-1 动量（15.62%）、同池等权（16.06%）与 SPY（13.17%）；详见 `src/stock_former/README.md`。
+- **训练不可逐位复现**：bf16 + TF32 + Flash Attention 反向原子累加导致同一命令重跑年化波动约 ±1pp（2026-12 实测 20.49%/0.91 vs 21.46%/0.94）；严格复现加 `--deterministic --no-compile`，且务必用 `--out-dir .../runs/<日期>` 避免覆盖生产目录（`src/strategies/output/` 未被 git 跟踪，覆盖不可回滚）。
+- **文档按机器分开管理**：`readme_zh.md`（通用流程 / 复现性 / 术语）、`readme_zh copy5090.md`（RTX 5090 32G 单卡）、`readme_zh_pro5000.md`（RTX PRO 5000 72G 单卡，日线 5 种子集成）、`readme_zh_h100.md`（4×H100 80G，`DataParallel` / `FSDP`）。跑训练前先看对应机器那份，**不要混用 `PY` 解释器路径与 `--hw` 档位**。
 
 
 

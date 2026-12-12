@@ -260,6 +260,7 @@ class SFConfig:
     seed: int = 7
     device: str = "cuda"
     compile: bool = False
+    deterministic: bool = False        # forced deterministic kernels (see determinism.py); recorded in run_manifest.json
     hw_profile: str = "5090"           # "auto" | "5090" | "pro5000" | "h100x4" | "h100x4_1b" | "h100x4_10b"
     multi_gpu: bool = False            # enable single-process nn.DataParallel across all visible GPUs
     use_fsdp: bool = False             # enable multi-process PyTorch FSDP FULL_SHARD (for 1B~10B+ models)

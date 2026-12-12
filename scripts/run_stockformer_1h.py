@@ -158,6 +158,7 @@ def build_1h_cfg(args) -> SFConfig:
         cfg.test_years = [2025, 2026]
         cfg.patience = 2
         cfg.warmup_steps = 10
+    cfg.deterministic = bool(args.deterministic)
     return cfg
 
 
@@ -218,6 +219,11 @@ def main() -> None:
     ap.add_argument("--checkpointing", action="store_true", help="enable activation checkpointing")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="force deterministic CUDA kernels for run-to-run reproducibility (slower; pair with --no-compile)",
+    )
     ap.add_argument("--quick", action="store_true")
 
     # IBKR execution
@@ -266,6 +272,15 @@ def main() -> None:
     if cfg.device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("CUDA not available; use /home/css/miniconda3/bin/python3 or --device cpu")
     configure_cuda()
+    if args.deterministic:
+        from src.stock_former.determinism import enable_determinism
+
+        enable_determinism()
+        if cfg.compile:
+            print(
+                "[determinism] torch.compile 仍在开启：融合内核不保证逐位一致，严格复现请追加 --no-compile",
+                flush=True,
+            )
 
     rank = int(os.environ.get("RANK", "0"))
     if rank == 0 and cfg.device == "cuda":

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -65,6 +67,130 @@ def set_seed(seed: int):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+# -------------------------------------------------- run provenance & safety
+ARCHIVE_FILES = (
+    "final_model.pt", "fold_ic.csv", "oos_metrics.csv", "oos_returns.csv",
+    "oos_yearly.csv", "oos_scores.npy", "oos_turnover.csv", "oos_equity.png",
+    "run_manifest.json",
+)
+
+
+def mean_row_ic(scores: np.ndarray, y: np.ndarray, min_names: int = 20) -> float:
+    """Mean per-date Pearson IC between scores and forward-return ranks (NaN-aware).
+
+    Same口径 as the test-set IC, so a validation IC computed from the *ensemble*
+    score is directly comparable to the test IC (single-seed ICs are noisier).
+    """
+    mask = np.isfinite(scores) & np.isfinite(y)
+    ics = [np.corrcoef(scores[j][mask[j]], y[j][mask[j]])[0, 1]
+           for j in range(len(scores)) if mask[j].sum() > min_names]
+    return float(np.nanmean(ics)) if ics else float("nan")
+
+
+def _git_revision() -> str:
+    """Short commit hash plus '-dirty' when the worktree holds uncommitted changes."""
+    try:
+        root = Path(__file__).resolve().parents[2]
+        rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root,
+                             capture_output=True, text=True, timeout=3).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=root,
+                               capture_output=True, text=True, timeout=5).stdout.strip()
+        if not rev:
+            return "unknown"
+        return f"{rev}{'-dirty' if dirty else ''}"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _already_archived(out: Path, name: str) -> bool:
+    """True when an identical copy (same size & mtime) already sits in ``<out>/history/*``."""
+    src = out / name
+    if not src.exists():
+        return False
+    st = src.stat()
+    for folder in (out / "history").glob("*/"):
+        cand = folder / name
+        if cand.exists():
+            cs = cand.stat()
+            if cs.st_size == st.st_size and int(cs.st_mtime) == int(st.st_mtime):
+                return True
+    return False
+
+
+def archive_existing(out: str | Path, names: Tuple[str, ...] = ARCHIVE_FILES) -> Optional[Path]:
+    """Copy previous run artefacts to ``<out>/history/<timestamp>/`` before they are overwritten.
+
+    ``all`` / ``train`` / ``walkforward`` rewrite the files in ``--out-dir`` in place and
+    ``src/strategies/output/`` is not tracked by git, so without this backup an older
+    validated model is lost forever (this happened on 2026-12-11).
+
+    Files already archived with the same size & mtime are skipped, so ``all`` (walkforward
+    then train_final) does not duplicate a 47 MB checkpoint twice.
+    """
+    out = Path(out)
+    present = [n for n in names if (out / n).exists() and not _already_archived(out, n)]
+    if not present:
+        return None
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    dst = out / "history" / stamp
+    suffix = 1
+    while dst.exists():
+        dst = out / "history" / f"{stamp}_{suffix}"
+        suffix += 1
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in present:
+            shutil.copy2(out / name, dst / name)
+    except OSError as exc:  # pragma: no cover - disk full / permissions
+        print(f"[archive] 跳过备份（{exc}）", flush=True)
+        return None
+    print(f"[archive] 已把上一版 {len(present)} 个产物备份到 {dst}", flush=True)
+    return dst
+
+
+def write_run_manifest(out: str | Path, cfg: SFConfig, panel: Dict[str, np.ndarray],
+                       stage: str, metrics: Optional[Dict[str, float]] = None) -> Path:
+    """Record what produced the files in ``out`` (git rev, config, panel shape, metrics)."""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "run_manifest.json"
+    previous: Dict[str, object] = {}
+    if path.exists():
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            previous = {}
+    stages = dict(previous.get("stages", {})) if isinstance(previous, dict) else {}
+    stamps = time.strftime("%Y-%m-%dT%H:%M:%S")
+    stages[stage] = {"at": stamps, "metrics": metrics or {}}
+    dates = pd.to_datetime(panel["dates"])
+    manifest = {
+        "out_dir": str(out),
+        "updated_at": stamps,
+        "git": _git_revision(),
+        "deterministic": bool(getattr(cfg, "deterministic", False)),
+        "compile": bool(cfg.compile),
+        "python": sys.version.split()[0],
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "panel": {
+            "timeframe": cfg.timeframe,
+            "bars": int(len(dates)),
+            "stocks": int(len(panel["tickers"])),
+            "start": str(dates[0]),
+            "end": str(dates[-1]),
+            "n_features": int(panel["feats"].shape[2]),
+            "n_market": int(panel["market"].shape[1]),
+        },
+        "config": dict(cfg.__dict__),
+        "stages": stages,
+    }
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    print(f"[manifest] 已记录运行快照 -> {path}", flush=True)
+    return path
 
 
 def _masked_ic(s: torch.Tensor, y: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
@@ -356,18 +482,24 @@ def walk_forward(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> pd.DataFrame:
                 models.append(mdl)
                 vics.append(vic)
             oos[test] = predict(models, gp, test, cfg)
+            # validation IC recomputed on the *ensemble* score -> same口径 as test IC
+            val_ens_ic = mean_row_ic(predict(models, gp, val, cfg), panel["y_main"][val])
             # test IC
             y = panel["y_main"][test]
             m = np.isfinite(y) & np.isfinite(oos[test])
             ics = [np.corrcoef(oos[t][m[j]], y[j][m[j]])[0, 1] for j, t in enumerate(test) if m[j].sum() > 20]
-            fold_rows.append({"year": year, "val_ic": float(np.mean(vics)), "test_ic": float(np.nanmean(ics)),
+            fold_rows.append({"year": year, "val_ic": float(np.mean(vics)),
+                              "val_ic_ens": val_ens_ic,
+                              "test_ic": float(np.nanmean(ics)),
                               "test_icir": float(np.nanmean(ics) / (np.nanstd(ics) + 1e-9))})
-            print(f"[fold {year}] val IC {np.mean(vics):+.4f} | test IC {np.nanmean(ics):+.4f}", flush=True)
+            print(f"[fold {year}] val IC {np.mean(vics):+.4f} (ensemble {val_ens_ic:+.4f}) | "
+                  f"test IC {np.nanmean(ics):+.4f}", flush=True)
             del models
             torch.cuda.empty_cache()
     print("\n" + mon.summary())
 
     out = Path(cfg.out_dir)
+    archive_existing(out)
     out.mkdir(parents=True, exist_ok=True)
     folds = pd.DataFrame(fold_rows)
     folds.to_csv(out / "fold_ic.csv", index=False)
@@ -406,6 +538,13 @@ def walk_forward(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> pd.DataFrame:
     yearly.to_csv(out / "oos_yearly.csv")
     print("\nYearly returns:\n" + yearly.map(lambda v: f"{v:+.1%}").to_string())
     np.save(out / "oos_scores.npy", oos)
+    row = table.iloc[0]
+    metrics = {k: float(row[k]) for k in ("CAGR", "Sharpe", "MaxDD", "Calmar") if k in table.columns}
+    metrics["folds"] = int(len(folds))
+    metrics["test_ic_mean"] = float(np.nanmean(folds["test_ic"])) if len(folds) else float("nan")
+    if len(folds) and "val_ic_ens" in folds.columns:
+        metrics["val_ic_ens_mean"] = float(np.nanmean(folds["val_ic_ens"]))
+    write_run_manifest(out, cfg, panel, "walkforward", metrics=metrics)
     return table
 
 
@@ -473,10 +612,14 @@ def train_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> List[StockFormer
             models.append(mdl)
     print(mon.summary())
     out = Path(cfg.out_dir)
+    archive_existing(out, ("final_model.pt",))
     out.mkdir(parents=True, exist_ok=True)
     torch.save({"state_dicts": [m.state_dict() for m in models], "config": cfg.__dict__,
                 "n_features": gp.F, "n_market": gp.M}, out / "final_model.pt")
     print(f"Saved ensemble ({len(models)}) -> {out / 'final_model.pt'}")
+    write_run_manifest(out, cfg, panel, "train_final",
+                       metrics={"ensemble": int(len(models)), "train_bars": int(len(train)),
+                                "val_bars": int(len(val))})
     return models
 
 

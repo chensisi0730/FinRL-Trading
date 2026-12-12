@@ -37,6 +37,7 @@
 | 同池合格成分股等权（0 成本） | +488.63% | 16.06% | 17.69% | 0.93 | 1.13 | -38.31% | — |
 | SPY 买入持有（0 成本） | +335.81% | 13.17% | 17.61% | 0.79 | 0.97 | -33.72% | — |
 
+- **复现性（reproducibility）**：默认训练是 `bf16` + `TF32` + `Flash Attention` 反向的原子累加，**不是逐位确定**的，同一命令重跑年化会有约 `±1` 个百分点的波动（2026-12-11 实测重跑为 20.49% / Sharpe 0.91，IC 均值反而 0.0345；数据与成分股口径均未变）。上表数字应理解为区间，需要严格复现请加 `--deterministic --no-compile`（详见 `readme_zh.md` 第十节）。
 - **样本外截面预测力**：2015–2026 共 12 个年份中 **11 年测试集 IC 为正**，12 年均值 `+0.0335`（其中 2017 `+0.0637`、2024 `+0.0611`、2025 `+0.0618`、2026 `+0.0496`）。
 - **头部单调性**：Top-15（25.45%）> Top-25（21.46%）> Top-40（20.29%）> Top-50（18.80%）> 同池等权（16.06%），表明截面排序 Alpha 在扣除 10bps 交易成本后依然显著且单调。
 
@@ -72,7 +73,10 @@ $PY scripts/run_stockformer.py walkforward --quick --out-dir src/strategies/outp
 $PY scripts/run_stockformer.py tune
 
 # 4) 完整 2015–2026 Walk-Forward + 最终集成模型训练 + 最新信号输出
-$PY scripts/run_stockformer.py all --compile
+$PY scripts/run_stockformer.py all --compile --out-dir src/strategies/output/runs/$(date +%Y%m%d)_off
+
+# 4b) 严格可复现跑法（关 TF32 与图编译，两次产物 md5 一致；会慢 5%–20%）
+$PY scripts/run_stockformer.py all --deterministic --no-compile --out-dir src/strategies/output/runs/$(date +%Y%m%d)_repro
 
 # 5) 仅加载已训练的 final_model.pt 重算最新目标持仓权重
 $PY scripts/run_stockformer.py signal --top-k 25
@@ -91,6 +95,8 @@ $PY scripts/run_stockformer.py execute --execute --budget 100000 --ib-port 4002
 - `data/stock_former/panel.npz` — 特征与标签面板缓存（`5015 × 499 × 20`）
 - `data/stock_former/weights_latest.json` — 最新交易日目标权重与前 40 名截面得分
 - `src/strategies/output/stock_former/final_model.pt` — 最终 3 种子集成模型权重
-- `src/strategies/output/stock_former/fold_ic.csv` — 各年度验证集 / 测试集 IC 与 ICIR
+- `src/strategies/output/stock_former/fold_ic.csv` — 各年度验证集 / 测试集 IC 与 ICIR（`val_ic` 为单种子早停口径，`val_ic_ens` 为集成分数口径，与 `test_ic` 可比）
+- `src/strategies/output/stock_former/run_manifest.json` — 运行快照：git 哈希（含 `-dirty`）、`deterministic` / `compile` 开关、GPU 与 torch 版本、面板形状与起止日期、完整 `config`、各阶段指标
+- `src/strategies/output/stock_former/history/<YYYYmmdd_HHMMSS>/` — 覆盖前自动备份的上一版产物（防"重跑覆盖掉已验证模型"）
 - `src/strategies/output/stock_former/oos_metrics.csv` / `oos_yearly.csv` / `oos_equity.png` — 样本外绩效表、分年收益与净值回撤图
 - `src/strategies/output/stock_former/gpu_tune_benchmark.csv` — RTX 5090 吞吐调优实测表
