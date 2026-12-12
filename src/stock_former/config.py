@@ -165,7 +165,8 @@ HARDWARE_PROFILES_1H: Dict[str, Dict[str, Any]] = {
         "dropout": 0.18,
         "batch_dates": 16,
         "grad_accum": 2,
-        "epochs": 14,
+        "epochs": 40,          # 强制训满 40 轮，中途不早停
+        "patience": 40,        # patience >= epochs -> 等价于关闭早停
         "lr": 8e-5,
         "ensemble": 1,
         "multi_gpu": False,
@@ -249,7 +250,8 @@ class SFConfig:
     weight_decay: float = 0.05
     warmup_steps: int = 30
     grad_clip: float = 1.0
-    patience: int = 5
+    patience: int = 5                  # <=0 或 >=epochs 时禁用早停（强制训满 epochs）
+    resume: bool = False               # 从 out_dir/final_model.pt 断点续训
     stock_dropout: float = 0.2         # randomly hide stocks per sample (cross-section augmentation)
     feat_noise: float = 0.05
     listnet_weight: float = 0.5

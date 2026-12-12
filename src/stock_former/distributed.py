@@ -146,6 +146,31 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
         activation_checkpointing=cfg.activation_checkpointing,
     )
     n_params = sum(p.numel() for p in base_model.parameters())
+
+    # ---- 断点续训：从 out_dir/final_model.pt 恢复 best 权重与已完成轮数 ----
+    start_ep = 0
+    resume_ic = -1e9
+    resumed_sd: Optional[Dict[str, torch.Tensor]] = None
+    if getattr(cfg, "resume", False):
+        resume_path = Path(cfg.out_dir) / "final_model.pt"
+        if resume_path.exists():
+            ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+            sds = ckpt.get("state_dicts")
+            if isinstance(sds, list) and sds:
+                resumed_sd = sds[0]
+                base_model.load_state_dict(resumed_sd)
+                resume_ic = float(ckpt.get("best_val_ic", -1e9))
+                start_ep = int(ckpt.get("epochs_done", 0))
+                if rank == 0:
+                    print(
+                        f"[FSDP] resume <- {resume_path} (epochs_done={start_ep}, best_val_ic={resume_ic:+.4f})",
+                        flush=True,
+                    )
+            elif rank == 0:
+                print("[FSDP] resume 请求但 checkpoint 无 state_dicts，改为从头训练", flush=True)
+        elif rank == 0:
+            print(f"[FSDP] resume 请求但 {resume_path} 不存在，改为从头训练", flush=True)
+
     if rank == 0:
         print(
             f"[FSDP] world_size={world_size} | params={n_params / 1e9:.2f}B ({n_params:,}) | "
@@ -184,13 +209,17 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, p)))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
+    # 续训时把 lr 调度推进到已完成轮数对应的 step，使 cosine 衰减位置正确
+    for _ in range(start_ep * opt_steps_per_ep):
+        sched.step()
     tokens_per_opt_step = per_step_global * gp.N * (cfg.lookback // cfg.patch + 1)
 
-    best_ic = -1e9
-    best_cpu_state: Optional[Dict[str, torch.Tensor]] = None
+    best_ic = resume_ic
+    best_cpu_state = resumed_sd  # 续训时以 checkpoint 权重为初始 best，避免长期不改善导致无保存
     bad = 0
+    ep = start_ep - 1  # 兜底：已训满时 range 为空，ep 保持该值
 
-    for ep in range(cfg.epochs):
+    for ep in range(start_ep, cfg.epochs):
         fsdp_model.train()
         # Deterministic epoch shuffle identical across ranks before sharding
         g = torch.Generator()
@@ -253,7 +282,7 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
             best_cpu_state = _extract_rank0_cpu_state(fsdp_model)
         else:
             bad += 1
-            if bad >= cfg.patience:
+            if cfg.patience > 0 and bad >= cfg.patience:
                 break
 
     out_path: Optional[Path] = None
@@ -268,10 +297,15 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
                 "n_features": gp.F,
                 "n_market": gp.M,
                 "best_val_ic": best_ic,
+                "epochs_done": ep + 1,
             },
             out_path,
         )
-        print(f"[FSDP] saved consolidated checkpoint ({n_params / 1e9:.2f}B params) -> {out_path}", flush=True)
+        print(
+            f"[FSDP] saved consolidated checkpoint ({n_params / 1e9:.2f}B params, "
+            f"epochs_done={ep + 1}) -> {out_path}",
+            flush=True,
+        )
     if dist.is_initialized():
         dist.barrier()
     return out_path

@@ -46,6 +46,8 @@ INFER_COMMANDS = {"signal", "rebacktest", "execute"}
 
 
 def configure_cuda() -> None:
+    # 用可扩展段降低 FSDP all-gather 带来的显存碎片，缓解多卡共存时的 OOM（显存溢出）
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -86,6 +88,10 @@ def build_1h_cfg(args) -> SFConfig:
         cfg.grad_accum = args.grad_accum
     if args.epochs:
         cfg.epochs = args.epochs
+    if args.patience is not None:
+        cfg.patience = args.patience
+    if args.resume:
+        cfg.resume = True
     if args.d_model:
         cfg.d_model = args.d_model
     if args.t_layers:
@@ -184,6 +190,8 @@ def main() -> None:
     ap.add_argument("--batch-dates", type=int)
     ap.add_argument("--grad-accum", type=int)
     ap.add_argument("--epochs", type=int)
+    ap.add_argument("--patience", type=int, help="早停耐心值；<=0 或 >=epochs 时禁用早停，强制训满 epochs")
+    ap.add_argument("--resume", action="store_true", help="从 out_dir/final_model.pt 断点续训（恢复 best 权重与已完成轮数）")
     ap.add_argument("--d-model", type=int)
     ap.add_argument("--t-layers", type=int)
     ap.add_argument("--x-layers", type=int)

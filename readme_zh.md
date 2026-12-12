@@ -460,14 +460,27 @@ CUDA_VISIBLE_DEVICES=0,1,2 nohup torchrun --nproc_per_node=3 scripts/run_stockfo
 echo $! > logs/sf_1h_10b.pid
 ```
 
-后台任务管理：
+后台任务管理与监控：
 
 ```bash
-tail -f logs/sf_1h_1b_dsa_20261211.log   # 实时看进度：loss / val IC / tok/s / 单卡峰值显存
-nvidia-smi                               # 另开窗口确认 GPU 利用率与功耗是否吃满（H100 应接近 700W）
-kill $(cat logs/sf_1h_1b_dsa.pid)        # 正常停止：torchrun 收到 SIGTERM 会连带收起各 rank 子进程
-pkill -f run_stockformer_1h              # 兜底清理（确认没有其它实验在跑再用）
+# 1) 实时看进度：每轮打印 loss / val IC / tok/s / 单卡峰值显存
+tail -f logs/sf_1h_1b_dsa_20261211.log
+
+# 2) GPU 监控：另开窗口确认利用率与功耗吃满（H100 应接近 700W）
+nvidia-smi
+watch -n 5 nvidia-smi --query-gpu=index,memory.used,utilization.gpu,power.draw --format=csv
+
+# 3) 进程存活检查：torchrun 应拉起「1 主进程 + N 个 rank」（3 卡即 4 个进程）
+ps aux | grep run_stockformer_1h.py | grep -v grep
+
+# 4) 正常停止：torchrun 收到 SIGTERM 会连带收起各 rank 子进程
+kill $(cat logs/sf_1h_1b_dsa.pid)
+
+# 5) 兜底清理（确认没有其它实验在跑再用）
+pkill -f run_stockformer_1h
 ```
+
+**异常判断**：`tail -f` 长时间（超过单轮耗时）无新行、进程数骤减（≠ `1 + N`）、或日志出现 `OOM` / `CUDA error` / `Traceback` 即为异常中断。中断后**不要重跑**，用 `--resume` 接着训（见 Q4.5），已训轮数存于 checkpoint 的 `epochs_done` 字段，不会从头再来。
 
 > 若训练机还会被更强制的断开策略杀会话（如运维定时清理空闲终端），把 `nohup` 换成 `setsid nohup ...` 让进程脱离当前会话（session）即可；代价是 PID 文件里的号可能不是最终进程号，清理时改用 `pkill -f`。
 
@@ -524,12 +537,29 @@ $PY scripts/plot_train_curves.py logs/a.log logs/b.log --out figs/cmp.png
 
 两个必须知道的现象：
 
-1. **最优轮次落在第 1 轮**：`ep01 IC=0.0224` 之后 ep02~ep06 全部更低（0.0054 / 0.0162 / 0.0164 / 0.0120 / 0.0183），而训练 loss 从 `+0.3515` 一路降到 `-0.1922`。训练集充分拟合、验证集零增益，属于「过拟合 + 模型容量相对样本量过大」的组合信号——495 只股票 × 6284 个训练时间步，摊到 1.21B 参数明显偏少，`d=2048` 的容量冗余。要改善优先降学习率（`--lr 2e-5`，默认 `8e-5`）并提高 `weight_decay`，其次才是加长历史；单纯加大 `--epochs` 没有意义，早停会先停。
+1. **最优轮次落在第 1 轮**：`ep01 IC=0.0224` 之后 ep02~ep06 全部更低（0.0054 / 0.0162 / 0.0164 / 0.0120 / 0.0183），而训练 loss 从 `+0.3515` 一路降到 `-0.1922`。训练集充分拟合、验证集零增益，属于「过拟合 + 模型容量相对样本量过大」的组合信号——495 只股票 × 6284 个训练时间步，摊到 1.21B 参数明显偏少，`d=2048` 的容量冗余。要改善优先降学习率（`--lr 2e-5`，默认 `8e-5`）并提高 `weight_decay`，其次才是加长历史；单纯加大 `--epochs` 没有意义，早停会先停。（**2026-12-12 更正**：此判断被 40 轮续训推翻，见下方「续训」记录——充分训练后 best IC 达 0.0343。）
 2. **落盘阶段出现过一次 OOM 告警**：`[rank2] ... trying to allocate 8564768768 bytes (free: 6141050880)`，发生在 rank-0 汇总全量 `state_dict` 的 all-gather 阶段；靠 `FullStateDictConfig(offload_to_cpu=True, rank0_only=True)` + `limit_all_gathers=True` 重试后仍成功保存。可暂不处理，但保存期间不要并行跑其它吃显存的任务。
 
 > **推理必须带 `--hw h100x4_1b`**：`load_final()` 用 checkpoint 里存的 `config` 还原网络结构（不受命令行影响），但 `lookback=224` 的滑窗切片取自命令行 `cfg`，档位填错会形状不匹配。`--hw` 里的 `x4` 只是档位代号，3 卡同样适用。
 
-### 6. 日线（`1d`）与小时线（`1h`）是分离的吗？
+> **2026-12-12 续训（已完成 40 轮）**：因首训欠拟合（仅 6 轮即被 `patience=5` 早停），改为 `--resume --epochs 40 --patience 40` 从 6 轮 best 权重续训满 40 轮（日志 `logs/sf_1h_1b_40ep_20261212.log`）。**最终 best val IC=+0.0343（第 32 轮）**，较首训 6 轮的 0.0224 提升约 53%，训练 loss 一路降到 `-0.7641` 且 val IC 后期稳定在 0.033 附近未回落——**证明首训的 `patience=5` 过早停止，1.21B 需要更多轮次收敛**。为此新增 `--resume`（断点续训）与 `--patience`（早停控制）两个开关，详见 Q4.5。
+
+> **2026-12-12 数据扩容 + 48h 训练（进行中）**：1h 面板从 5 年（`D=8285`、`N=495`）扩容到 **20 年（`D=34970`、`N=499`，2007-01 ~ 2026-12）**，训练集从 6284 涨到 **32883（约 5.2 倍）**，补齐了「1.21B 参数数据不足」的短板。已从头重训（非 resume），`--epochs 55 --patience 55` ≈ 48 小时，输出目录 `sf_1h_1b_20261212`，日志 `logs/sf_1h_1b_20y_20261212.log`。
+
+### 6. 202M（h100x4）三种子实测记录
+
+同日用 `--hw h100x4`（`d=1024`、12+4 层、`ensemble=3`）在 3 卡 H100 上训练 202.8M 模型（日志 `logs/sf_1h_h100_20261211.log`）。**必须加 `--checkpointing`**，否则截面注意力激活会把主卡撑爆（实测无 ckpt 时 GPU 0 溢出 79 G）。单卡峰值 58.5 GiB，吞吐 0.71M tok/s，产物 `final_model.pt` 2.3 GB。
+
+| 种子 | 最优 val IC | 最优轮次 | 实际轮次（早停） |
+| :--- | ---: | ---: | ---: |
+| s0 | +0.0129 | 6 | 11 |
+| s1 | +0.0358 | 9 | 14 |
+| s2 | +0.0270 | 8 | 13 |
+| **三种子均值** | **+0.0252** | — | — |
+
+结论：三种子均值 0.0252 高于 1.21B 版的 0.0224，且 s1 单种子做到 0.0358（第 9 轮才见顶，曲线健康）。印证「小时线上 495 股 × 5 年数据喂不饱 1B 参数，202M + 多种子集成是更划算的配置」。但 0.025 量级的截面 IC 仍偏弱，下一步提升应着眼**特征 / 标签 / 正则**（降 `--lr`、加 `weight_decay`、引入更强因子），而非堆参数或堆轮次。（**2026-12-12 更正**：1.21B 训满 40 轮后 best IC 达 0.0343，已反超 202M 三种子均值 0.0252、逼近 s1 单种子 0.0358，说明在充分训练下「堆轮次」依然有效，早停过激会错杀大模型。）
+
+### 7. 日线（`1d`）与小时线（`1h`）是分离的吗？
 
 **结论：数据、面板、模型、信号、绩效五层完全分离，只有「模型结构 + 训练/回测/执行代码 + 成分股与基准数据」是共用的。**
 
@@ -629,6 +659,24 @@ python scripts/run_stockformer.py train --horizon 60 --lookback 126 --rebalance-
 ### Q4：`h100x4` 的 `epochs` 是多少？能改吗？
 
 `h100x4` 的 1 小时线配置默认 `epochs=18`、`ensemble=3`（3 个种子）。要改可用 `--epochs 数字` 覆盖。注意有早停（early stopping）机制 `patience=5`：验证 IC 连续 5 个 epoch 不涨就提前停，实际跑的 epoch 可能少于设定值。
+
+### Q4.5：如何强制训满 N 轮 / 断点续训？
+
+`h100x4_1b`（1h）档位已把默认 `epochs` 提到 `40`、`patience=40`（`patience ≥ epochs` 时等价于关闭早停）。两个新增开关：
+
+- `--patience N`：早停耐心值；`--patience 0` 或 `≥ epochs` 时禁用早停，强制训满 `--epochs` 轮。
+- `--resume`：从 `--out-dir` 下的 `final_model.pt` 断点续训（恢复 best 权重 + 已完成轮数 `epochs_done`）；checkpoint 缺失或无 `state_dicts` 时自动回退为从头训练。
+
+续训示例（**必须指向已含 checkpoint 的目录**，且 `--hw`/`--sentiment` 与上次一致，否则形状不匹配）：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 torchrun --nproc_per_node=3 scripts/run_stockformer_1h.py train \
+  --hw h100x4_1b --sentiment dsa \
+  --out-dir src/strategies/output/sf_1h_1b_20261211 \
+  --resume --epochs 40 --patience 40
+```
+
+> 续训时 `--out-dir` 直接给带日期的目录（如 `sf_1h_1b_20261211`），不要再叠加 `--date-tag`（那会生成新日期目录、找不到旧 checkpoint）。
 
 ### Q5：如何后台训练、避免误触 Ctrl+C 中断？
 
