@@ -169,7 +169,7 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
 | `src/trading/ib_manager.py` | IB TWS / IB Gateway 交易管理适配器（兼容 `TradeExecutor`） |
 | `scripts/ib_auto_trader.py` | 全自动定期增量行情同步与买卖轮动守护进程 |
 | `scripts/run_top20_backtest_and_ib_paper.py` | 四大市场日线/小时线 10 年回测与手动调仓工具 |
-| `scripts/sync_to_server.sh` | 一键 rsync 同步本仓库到 `dmin@172.16.200.184:/home/dmin/gen-ego-world/ib/FinRL-Trading/data`（默认排除 `data/`、`.env`、日志；`--only <路径>` 可只传指定项） |
+| `scripts/sync_to_server.sh` | 一键 rsync 同步本仓库到 `dmin@172.16.200.184:/home/dmin/gen-ego-world/ib/FinRL-Trading`（**远端是仓库根，不带 `/data`**；默认排除 `data/`、`.env`、日志、`._*` 碎片；`--only <路径>` 可只传指定项并保留相对路径） |
 | `data/top20_10y/` | 四大市场前 20 市值股票 10 年日线数据及元数据 `metadata_top20_summary.csv` |
 | `data/top20_1h/` | 四大市场前 20 市值股票 10 年 1 小时线数据 |
 | `data/backtest_ib_summary/` | 10 年回测绩效总表 `backtest_1d_1h_summary.csv` 与各市场净值曲线 |

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # 用途：把本仓库同步（rsync，远程增量同步）到远程服务器
-# 默认目标：dmin@172.16.200.184:/home/dmin/gen-ego-world/ib/FinRL-Trading/data
+# 默认目标：dmin@172.16.200.184:/home/dmin/gen-ego-world/ib/FinRL-Trading
+# 注意：远端目标必须是仓库根目录，不能带 /data 后缀。
+#       因为 --only 分支用 rsync -R（保留相对路径），若远端是 .../FinRL-Trading/data，
+#       再传 data/top500_20y_daily 就会拼成 .../FinRL-Trading/data/data/top500_20y_daily。
 # 用法：
 #   ./scripts/sync_to_server.sh                 # 全量同步（不含 data/）
 #   ./scripts/sync_to_server.sh -n              # 预演（dry-run），只打印将变更的文件
@@ -16,8 +19,13 @@ set -euo pipefail
 
 HOST="${HOST:-172.16.200.184}"
 SSH_USER="${SSH_USER:-dmin}"
-REMOTE_DIR="${REMOTE_DIR:-/home/dmin/gen-ego-world/ib/FinRL-Trading/data}"
+REMOTE_DIR="${REMOTE_DIR:-/home/dmin/gen-ego-world/ib/FinRL-Trading}"
 SSH_PORT="${SSH_PORT:-22}"
+
+# 防御：REMOTE_DIR 若指向 .../data，--only 分支的 rsync -R 会拼出 data/data/ 双层目录
+if [[ "$REMOTE_DIR" == */data || "$REMOTE_DIR" == */data/ ]]; then
+    echo "警告：REMOTE_DIR=$REMOTE_DIR 以 /data 结尾，--only 同步会出现双层 data/data；建议设为仓库根目录" >&2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -28,7 +36,8 @@ WITH_DATA=0
 ONLY=()
 
 usage() {
-    sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    # 按标记行截取，避免头部注释增删后 help 输出错位
+    sed -n '/^# 用法：/,/^# 环境变量/p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//' -e '$d'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -48,17 +57,25 @@ done
 SSH_OPTS=(-p "$SSH_PORT" -o StrictHostKeyChecking=accept-new
           -o ControlMaster=auto -o ControlPath="/tmp/ssh-sync-%r@%h:%p" -o ControlPersist=120)
 
-EXCLUDES=(
-    --exclude='.git/'
-    --exclude='.env'
+# 两个分支（全量 / --only）都要生效的"碎片 / 缓存"排除项。
+# --only 分支原来不带任何排除，导致 --only data/xxx 会把 ._* 一起传过去。
+COMMON_EXCLUDES=(
+    --exclude='._*'          # macOS AppleDouble 隐藏碎片（U 盘 / exFAT 拷贝常见）
+    --exclude='.DS_Store'
     --exclude='__pycache__/'
     --exclude='*.pyc'
+    --exclude='*.log'
+)
+
+EXCLUDES=(
+    "${COMMON_EXCLUDES[@]}"
+    --exclude='.git/'
+    --exclude='.env'
     --exclude='.venv/'
     --exclude='venv/'
     --exclude='.idea/'
     --exclude='.vscode/'
     --exclude='logs/'
-    --exclude='*.log'
     --exclude='.pytest_cache/'
     --exclude='node_modules/'
     --exclude='src/strategies/output/'
@@ -89,7 +106,7 @@ else
         fi
         echo "→ $p"
         rsync -azR --human-readable --partial --info=progress2 \
-            "${DRY_RUN[@]}" "${DELETE[@]}" \
+            "${DRY_RUN[@]}" "${DELETE[@]}" "${COMMON_EXCLUDES[@]}" \
             -e "ssh ${SSH_OPTS[*]}" \
             "$LOCAL_DIR/./$p" "$SSH_USER@$HOST:$REMOTE_DIR/"
     done
