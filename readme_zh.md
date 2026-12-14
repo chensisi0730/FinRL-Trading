@@ -182,6 +182,11 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
    - **会话冲突（Error 162）**：IB 只允许一个「交易类」会话，手机 App 或另一台电脑登录后，本地网关的历史行情会被全局封禁——表现为请求 90~180 秒无响应、返回 0 根，`reqContractDetails`（不依赖数据场）却正常。此时本地重登无效，必须让外部设备登出。
    - **⚠️ 数据场断裂（最常见，先查这个）**：若日志出现 `2103 Market data farm connection is broken:usfarm`、`2105 HMDS data farm connection is broken:ushmds`，说明网关连不上美国行情服务器，股票历史数据全超时、期货历史数据报 `Error 200 No security definition`（`reqContractDetails` 仍正常）。**根因通常是 Clash / Surge 等代理的 TUN 虚拟网卡劫持**——它把网关到 IB 美国数据场（4001 端口）的连接转给只支持 443 的代理节点，于是 `api.ibkr.com:443` 通、数据场全断。**处置：退出代理软件**（Clash 菜单 → 退出），重启网关后 `2106 HMDS data farm connection is OK:ushmds` 即恢复。同时网关不应配代理（`~/Jts/jts.ini` 的 `[Communication]` 段删掉 `HttpProxyHost`/`HttpProxyPort`，China 区直连 `mcgw1.ibllc.com.cn:4001` 即可）。判据口诀：`apachmds` OK 但 `ushmds` broken ⇒ 美国通道被劫持，不是账号问题。
    - **`ensure_ib_gateway.sh` 误杀坑**：其 `api_ok` 探活只给 40 秒，Gateway 冷启动到数据场就绪常需 1~3 分钟，会把刚登录成功的健康网关 SIGTERM 掉（IBC 日志会留下 `Login has completed` 紧接 `exit status 143` 的证据）。冷启动场景请直接调 `~/ibc/gatewaystartmacos.sh -inline` 并给足预热时间，别用该脚本判活。
+   - **换月复权（比例式向后复权 / Ratio Back-Adjustment）**：原始拼接数据中 `adj_close == close`，换月点存在合约展期跳空（ES 约 1~3%、天然气 NG 高达 47%）。独立复权模块 `src/data/futures_roll_adjust.py` 保留原始 `open/high/low/close` 不变，仅基于换月比例因子 `new_open / previous_close` 从最新合约反向累乘重算 `adj_close`（最新 K 线 `adj_close == close`，严格幂等，且保证历史价格恒正）。`download_futures_5m.py` 与 `download_index_futures_1h.py` 已接入自动复权；存量数据可随时用以下命令预览或批量修复：
+     ```bash
+     /home/css/miniconda3/bin/python3 scripts/fix_futures_roll_adjustment.py --dry-run
+     /home/css/miniconda3/bin/python3 scripts/fix_futures_roll_adjustment.py
+     ```
 
 ---
 

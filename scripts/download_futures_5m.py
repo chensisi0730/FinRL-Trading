@@ -27,6 +27,7 @@
 
 import argparse
 import logging
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,10 @@ from download_index_futures_1h import IBErrorCollector
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.data.futures_roll_adjust import compute_ratio_back_adjusted_close
 DEFAULT_OUT_DIR = PROJECT_ROOT / "data" / "futures_5m"
 
 IB_HOST = "127.0.0.1"
@@ -307,6 +312,7 @@ def download_symbol(
     if df.empty:
         return None
     df = df.sort_values("datetime").reset_index(drop=True)
+    df, _ = compute_ratio_back_adjusted_close(df)
     df.to_csv(csv_path, index=False)
 
     return {

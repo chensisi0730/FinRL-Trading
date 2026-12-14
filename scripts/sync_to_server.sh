@@ -15,6 +15,7 @@
 #  事例: 
 # ./scripts/sync_to_server.sh --only data/top500_20y_daily 
 # ./scripts/sync_to_server.sh --only data/top500_20y_1h
+# ./scripts/sync_to_server.sh --only dog1.zip
 set -euo pipefail
 
 HOST="${HOST:-172.16.200.184}"
