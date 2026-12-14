@@ -232,6 +232,7 @@ class SFConfig:
     use_news_features: bool = False      # legacy alias: True implies sentiment_mode="all" when master toggle is unset
     use_dsa_screening_factors: bool = False  # toggle: True appends 18 DSA multi-strategy screening & quant factors
     use_sec_event_factors: bool = False      # toggle: True appends 8 dedicated SEC EDGAR 8-K/6-K event channels
+    use_earnings_surprise_factors: bool = False  # toggle: True appends 8 structured Earnings Surprise (PEAD) channels
 
     # ----------------------------------------------------------------- model
     lookback: int = 64                 # trading days per sample

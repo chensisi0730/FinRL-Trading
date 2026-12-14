@@ -504,6 +504,32 @@ $PY scripts/run_stockformer_1h.py all --hw auto \
     --out-dir src/strategies/output/stock_former_1h_hybrid
 ```
 
+### 2.10 结构化财报预期差因子（`--with-earnings-surprise`，Earnings Surprise / PEAD）
+
+针对 SEC 8-K 中 `2.02`（财报发布）默认“有事件、无方向”的痛点，本项目新增免费、零公关水分的**结构化财报预期差（实际 EPS vs 华尔街一致预期）**全历史采集脚本 `scripts/fetch_earnings_surprise.py` 与特征模块 `src/stock_former/earnings_surprise_features.py`：
+
+- **数据口径（严格防未来函数）**：拉取 Yahoo Finance 过去 20+ 年季度财报预期差（含精确美东发布时间戳，16:00 盘后自动顺延至次一交易日），对极少数已退市/缺失标的自动由本地 `data/fundamental_data_full.csv` 做季节性随机游走兜底，输出 `data/earnings_surprise/earnings_surprise_history.csv`。
+- **8 条严格因果 PEAD 通道（`EARNINGS_SURPRISE_FEATURES`）**：
+  - `earnings_sue_latest`（最新一期标准化未预期盈余 SUE）
+  - `earnings_surprise_pct_latest`（最新一期 EPS 超预期百分比）
+  - `earnings_surprise_decay10`（财报后 10 日短期脉冲冲击）与 `earnings_surprise_decay45`（45 日中期 PEAD 漂移）
+  - `earnings_beat_streak`（连续超预期/暴雷季度数）
+  - `earnings_eps_yoy_growth`（EPS 同比增速）与 `earnings_eps_yoy_accel`（EPS 同比加速度/业绩拐点）
+  - `earnings_days_since_decay`（距最近财报发布的新鲜度衰减）
+- **协同架构调制**：开启 `--with-earnings-surprise` 并配合 `--conditioning hybrid` 时，这 8 条结构化财报预期差通道会自动并入 `FiLM / Cross-Attention` 的条件上下文分支（`C=16`），让模型直接按“华尔街真实预期差”动态切换权重！
+
+```bash
+# 1. 下载 / 增量刷新全量 20 年结构化财报预期差（支持断点续拉与 --refresh-recent）
+$PY scripts/fetch_earnings_surprise.py --workers 6
+
+# 2. 终极满配训练（F=58, M=9, cond=hybrid(C=16) + 30% 做空上限）
+$PY scripts/run_stockformer.py all \
+    --sentiment dsa --with-dsa-screening --with-sec-events --with-earnings-surprise \
+    --event-weighted-loss --long-short-gate --conditioning hybrid \
+    --short-ratio 0.30 --short-k 10 --compile --date-tag \
+    --out-dir src/strategies/output/stock_former_full_pead
+```
+
 ### 3. 做模型推理（`signal`，生成最新选股信号）
 
 推理同样支持 `--sentiment`，**但要求输入维度 ≥ 模型训练时的维度**。最稳妥的做法是**训练与推理完全一致**：

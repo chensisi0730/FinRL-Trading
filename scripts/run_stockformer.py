@@ -73,6 +73,7 @@ def build_cfg(args) -> SFConfig:
             cfg.sentiment_mode = str(sf_env.sentiment_mode)
             cfg.use_dsa_screening_factors = bool(getattr(sf_env, "use_dsa_screening_factors", False))
             cfg.use_sec_event_factors = bool(getattr(sf_env, "use_sec_event_factors", False))
+            cfg.use_earnings_surprise_factors = bool(getattr(sf_env, "use_earnings_surprise_factors", False))
             cfg.use_event_weighted_loss = bool(getattr(sf_env, "use_event_weighted_loss", False))
             cfg.event_loss_strength = float(getattr(sf_env, "event_loss_strength", 1.0))
             cfg.use_long_short_gate = bool(getattr(sf_env, "use_long_short_gate", False))
@@ -139,6 +140,10 @@ def build_cfg(args) -> SFConfig:
         cfg.use_sec_event_factors = True
     if args.no_sec_events:
         cfg.use_sec_event_factors = False
+    if args.with_earnings_surprise:
+        cfg.use_earnings_surprise_factors = True
+    if args.no_earnings_surprise:
+        cfg.use_earnings_surprise_factors = False
     if args.event_weighted_loss:
         cfg.use_event_weighted_loss = True
     if args.no_event_weighted_loss:
@@ -313,6 +318,16 @@ def main() -> None:
         help="disable dedicated SEC EDGAR event channels",
     )
     ap.add_argument(
+        "--with-earnings-surprise",
+        action="store_true",
+        help="append 8 structured Earnings Surprise (SUE / EPS surprise / YoY accel) channels",
+    )
+    ap.add_argument(
+        "--no-earnings-surprise",
+        action="store_true",
+        help="disable structured Earnings Surprise channels",
+    )
+    ap.add_argument(
         "--event-weighted-loss",
         action="store_true",
         help="enable SEC event-weighted IC + bidirectional ListNet training loss",
@@ -443,6 +458,7 @@ def main() -> None:
         f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} M={panel['market'].shape[1]} "
         f"sentiment={cfg.effective_sentiment_mode()} dsa_screening={'on' if cfg.use_dsa_screening_factors else 'off'} "
         f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} "
+        f"earnings={'on' if cfg.use_earnings_surprise_factors else 'off'} "
         f"event_loss={'on(x' + str(cfg.event_loss_strength) + ')' if cfg.use_event_weighted_loss else 'off'} "
         f"ls_gate={'on' if cfg.use_long_short_gate else 'off'} "
         f"cond={cfg.conditioning_mode}(C={panel['cond'].shape[2] if 'cond' in panel else 0}) | "

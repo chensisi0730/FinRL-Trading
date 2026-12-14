@@ -803,6 +803,7 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
            "sentiment_mode": cfg.effective_sentiment_mode(),
            "use_dsa_screening_factors": bool(getattr(cfg, "use_dsa_screening_factors", False)),
            "use_sec_event_factors": bool(getattr(cfg, "use_sec_event_factors", False)),
+           "use_earnings_surprise_factors": bool(getattr(cfg, "use_earnings_surprise_factors", False)),
            "use_event_weighted_loss": bool(getattr(cfg, "use_event_weighted_loss", False)),
            "use_long_short_gate": bool(getattr(cfg, "use_long_short_gate", False)),
            "conditioning_mode": str(getattr(models[0], "conditioning_mode", getattr(cfg, "conditioning_mode", "none"))) if models else str(getattr(cfg, "conditioning_mode", "none")),

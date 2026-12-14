@@ -345,6 +345,14 @@ def build_panel_1h(cfg: SFConfig) -> Path:
         cache_path=out / "sec_event_features_1h.npz",
         sqlite_path=Path("data/stock_former/news_sentiment_cache.sqlite"),
     )
+    from .earnings_surprise_features import DEFAULT_EARNINGS_CSV, build_earnings_surprise_cache_for_panel
+    if DEFAULT_EARNINGS_CSV.exists():
+        build_earnings_surprise_cache_for_panel(
+            panel_dates=[s.strftime("%Y-%m-%d %H:%M") for s in slots[sl:]],
+            panel_tickers=tickers,
+            cache_path=out / "earnings_surprise_features_1h.npz",
+            earnings_csv_path=DEFAULT_EARNINGS_CSV,
+        )
     return path
 
 
@@ -388,6 +396,24 @@ def load_panel_1h(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]
             panel_tickers=panel["tickers"],
             cache_path=sec_cache_1h,
             sqlite_path=Path("data/stock_former/news_sentiment_cache.sqlite"),
+        ),
+    )
+    from .earnings_surprise_features import (
+        DEFAULT_EARNINGS_CSV,
+        attach_earnings_surprise_features,
+        build_earnings_surprise_cache_for_panel,
+    )
+
+    earnings_cache_1h = Path(cfg.data_dir) / "earnings_surprise_features_1h.npz"
+    panel = attach_earnings_surprise_features(
+        panel=panel,
+        cache_path=earnings_cache_1h,
+        enabled=bool(getattr(cfg, "use_earnings_surprise_factors", False)),
+        auto_build_fn=lambda: build_earnings_surprise_cache_for_panel(
+            panel_dates=panel["dates"],
+            panel_tickers=panel["tickers"],
+            cache_path=earnings_cache_1h,
+            earnings_csv_path=DEFAULT_EARNINGS_CSV,
         ),
     )
     if bool(getattr(cfg, "use_event_weighted_loss", False)):

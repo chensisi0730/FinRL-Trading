@@ -28,6 +28,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .earnings_surprise_features import EARNINGS_SURPRISE_FEATURES
 from .news_features import LLM_NEWS_FEATURES
 from .sec_event_features import SEC_EVENT_FEATURES
 
@@ -101,7 +102,14 @@ def build_condition_context_tensor(
             collected_slices.append(sec_tensor)
             collected_names.extend(SEC_EVENT_FEATURES)
 
-    # (2) Optional LLM news channels if already present in panel
+    # (2) Optional structured Earnings Surprise channels if attached to panel
+    present_earnings = [channel for channel in EARNINGS_SURPRISE_FEATURES if channel in existing_names]
+    if present_earnings:
+        earnings_indices = [existing_names.index(channel) for channel in present_earnings]
+        collected_slices.append(panel["feats"][:, :, earnings_indices].astype(np.float16, copy=False))
+        collected_names.extend(present_earnings)
+
+    # (3) Optional LLM news channels if already present in panel
     present_news = [channel for channel in LLM_NEWS_FEATURES if channel in existing_names]
     if present_news:
         news_indices = [existing_names.index(channel) for channel in present_news]
