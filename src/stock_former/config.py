@@ -281,6 +281,13 @@ class SFConfig:
     gate_exposure: float = 0.0         # equity exposure when gate is off
     short_ratio: float = 0.0           # optional short book exposure (hard-capped at 0.30 = 30%)
     short_k: int = 10                  # number of short positions when short_ratio > 0
+    use_long_short_gate: bool = False  # toggle: SEC severe-negative long veto + short resonance boost + anti-squeeze
+    long_veto_severe_threshold: float = 0.55      # SEC severe-negative decay threshold to veto fresh hard landmines
+    long_governance_penalty: float = 0.0          # optional long ranking penalty for governance distress (0 = off)
+    short_boost_severe_negative: float = 1.00     # short score boost (in z-score units) on weak-score + SEC landmine
+    short_boost_governance: float = 0.50          # short score boost on weak-score + governance distress
+    short_resonance_max_zscore: float = 0.0       # only boost short candidates already below this model z-score
+    short_block_catalyst_threshold: float = 1.50  # block shorting stocks with strong recent SEC positive catalyst
     test_years: List[int] = field(default_factory=lambda: list(range(2015, 2027)))
 
     def effective_sentiment_mode(self) -> str:

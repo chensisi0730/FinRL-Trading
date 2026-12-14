@@ -19,6 +19,12 @@ import torch.nn.functional as F
 
 from .config import SFConfig
 from .event_weighted_loss import compute_stockformer_training_loss
+from .long_short_gate import (
+    LongShortGateBundle,
+    LongShortGateConfig,
+    build_long_short_gate_bundle,
+    select_long_short_target_weights,
+)
 from .model import StockFormer
 
 
@@ -383,10 +389,51 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
 
 
 # ---------------------------------------------------------------- portfolio
+def _build_long_short_gate_config(cfg: SFConfig) -> LongShortGateConfig:
+    return LongShortGateConfig(
+        enabled=bool(getattr(cfg, "use_long_short_gate", False)),
+        long_veto_severe_threshold=float(getattr(cfg, "long_veto_severe_threshold", 0.55)),
+        long_governance_penalty=float(getattr(cfg, "long_governance_penalty", 0.0)),
+        short_boost_severe_negative=float(getattr(cfg, "short_boost_severe_negative", 1.00)),
+        short_boost_governance=float(getattr(cfg, "short_boost_governance", 0.50)),
+        short_resonance_max_zscore=float(getattr(cfg, "short_resonance_max_zscore", 0.0)),
+        short_block_catalyst_threshold=float(getattr(cfg, "short_block_catalyst_threshold", 1.50)),
+    )
+
+
+def _resolve_long_short_gate_bundle(
+    cfg: SFConfig,
+    panel: Dict[str, np.ndarray],
+) -> Optional[LongShortGateBundle]:
+    gate_cfg = _build_long_short_gate_config(cfg)
+    if not gate_cfg.enabled:
+        return None
+    from .sec_event_features import build_sec_event_cache_for_panel
+
+    is_hourly = str(getattr(cfg, "timeframe", "1d")).lower() == "1h"
+    cache_name = "sec_event_features_1h.npz" if is_hourly else "sec_event_features.npz"
+    sec_cache_path = Path(cfg.data_dir) / cache_name
+    sqlite_path = Path("data/stock_former/news_sentiment_cache.sqlite") if is_hourly else Path(cfg.data_dir) / "news_sentiment_cache.sqlite"
+    return build_long_short_gate_bundle(
+        panel=panel,
+        sec_cache_path=sec_cache_path,
+        gate_config=gate_cfg,
+        auto_build_fn=lambda: build_sec_event_cache_for_panel(
+            panel_dates=panel["dates"],
+            panel_tickers=panel["tickers"],
+            cache_path=sec_cache_path,
+            sqlite_path=sqlite_path,
+        ),
+    )
+
+
 def backtest_scores(scores: np.ndarray, ret_next: np.ndarray, eligible: np.ndarray,
-                    cfg: SFConfig, gate: Optional[np.ndarray] = None):
+                    cfg: SFConfig, gate: Optional[np.ndarray] = None,
+                    ls_gate_bundle: Optional[LongShortGateBundle] = None):
     """Top-K equal weight with rank buffer, rebalanced every `rebalance_days`, weights drift between.
 
+    Supports optional SEC long-short eligibility gate & short resonance boost when ``ls_gate_bundle``
+    is supplied and ``cfg.use_long_short_gate`` is enabled.
     Returns (gross_ret [T], turnover [T], weights [T, N]); turnover = sum |Δw| (two-sided traded notional).
     """
     T, N = scores.shape
@@ -394,48 +441,36 @@ def backtest_scores(scores: np.ndarray, ret_next: np.ndarray, eligible: np.ndarr
     gross = np.zeros(T)
     turn = np.zeros(T)
     W = np.zeros((T, N), dtype=np.float32)
-    K = cfg.top_k
+    gate_cfg = _build_long_short_gate_config(cfg) if ls_gate_bundle is not None else None
+    total_rebalances = 0
+    total_long_vetoes = 0
+    total_forced_exits = 0
+    total_short_blocks = 0
+    total_short_resonance = 0
     for i in range(T):
         if i % cfg.rebalance_days == 0:
-            s = np.where(eligible[i] & np.isfinite(scores[i]), scores[i], -np.inf)
-            order = np.argsort(-s)
-            rank = np.empty(N, dtype=np.int64)
-            rank[order] = np.arange(N)
-            n_ok = int(np.isfinite(s).sum())
-            k = min(K, n_ok)
-            held = np.where(w > 0)[0]
-            keep = [j for j in held if np.isfinite(s[j]) and rank[j] < K * cfg.hold_buffer]
-            keep = sorted(keep, key=lambda j: rank[j])[:k]
-            chosen = list(keep)
-            for j in order[:n_ok]:
-                if len(chosen) >= k:
-                    break
-                if j not in chosen:
-                    chosen.append(j)
             expo = 1.0 if gate is None else float(gate[i])
             s_ratio = min(max(0.0, float(getattr(cfg, "short_ratio", 0.0))), 0.30)
-            tgt = np.zeros(N)
-            if chosen and expo > 0:
-                long_expo = expo * (1.0 - s_ratio) if s_ratio > 0 else expo
-                tgt[chosen] = long_expo / len(chosen)
-                if s_ratio > 0 and n_ok > len(chosen):
-                    sk = min(max(1, int(getattr(cfg, "short_k", 10))), n_ok - len(chosen))
-                    # Rank from worst to best for short basket with symmetric hold buffer
-                    rev_order = [j for j in order[:n_ok][::-1] if j not in chosen]
-                    rev_rank = {j: r_idx for r_idx, j in enumerate(rev_order)}
-                    held_short = np.where(w < 0)[0]
-                    keep_short = sorted(
-                        [j for j in held_short if j in rev_rank and rev_rank[j] < sk * cfg.hold_buffer],
-                        key=lambda j: rev_rank[j],
-                    )[:sk]
-                    short_chosen = list(keep_short)
-                    for j in rev_order:
-                        if len(short_chosen) >= sk:
-                            break
-                        if j not in short_chosen:
-                            short_chosen.append(j)
-                    if short_chosen:
-                        tgt[short_chosen] = -(expo * s_ratio) / len(short_chosen)
+            sk = max(1, int(getattr(cfg, "short_k", 10)))
+            tgt, diag = select_long_short_target_weights(
+                raw_scores=scores[i],
+                eligible_mask=eligible[i],
+                previous_weights=w,
+                top_k_long=cfg.top_k,
+                hold_buffer=cfg.hold_buffer,
+                gross_exposure=expo,
+                short_ratio=s_ratio,
+                short_k=sk,
+                gate_config=gate_cfg,
+                severe_negative_row=ls_gate_bundle.severe_negative_decay[i] if ls_gate_bundle is not None else None,
+                negative_governance_row=ls_gate_bundle.negative_governance_decay[i] if ls_gate_bundle is not None else None,
+                positive_catalyst_row=ls_gate_bundle.positive_catalyst_decay[i] if ls_gate_bundle is not None else None,
+            )
+            total_rebalances += 1
+            total_long_vetoes += diag.long_vetoed_count
+            total_forced_exits += diag.long_forced_exit_count
+            total_short_blocks += diag.short_blocked_catalyst_count
+            total_short_resonance += diag.short_resonance_selected_count
             turn[i] = np.abs(tgt - w).sum()
             w = tgt
         W[i] = w
@@ -446,6 +481,14 @@ def backtest_scores(scores: np.ndarray, ret_next: np.ndarray, eligible: np.ndarr
         val = w * (1 + r)
         tot = val.sum() + cash
         w = val / tot if tot > 0 else w
+    if gate_cfg is not None and gate_cfg.enabled and total_rebalances > 0:
+        print(
+            f"[ls-gate] backtest audit ({total_rebalances} rebalances): "
+            f"long_veto_hits={total_long_vetoes} (forced_exits={total_forced_exits}) | "
+            f"short_anti_squeeze_blocks={total_short_blocks} | "
+            f"short_resonance_picks={total_short_resonance}",
+            flush=True,
+        )
     return gross, turn, W
 
 
@@ -534,15 +577,17 @@ def walk_forward(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> pd.DataFrame:
     elig = panel["eligible"][sel]
     rn = panel["ret_next"][sel]
     gate = _trend_gate(panel["spy"], cfg)[sel] if cfg.trend_gate else None
+    ls_gate_full = _resolve_long_short_gate_bundle(cfg, panel)
+    ls_gate_sel = ls_gate_full.slice_rows(sel) if ls_gate_full is not None else None
 
-    def run(scores, g=None):
-        gross, turn, W = backtest_scores(scores, rn, elig, cfg, g)
+    def run(scores, g=None, lsg=None):
+        gross, turn, W = backtest_scores(scores, rn, elig, cfg, g, ls_gate_bundle=lsg)
         net = gross - turn * cfg.cost_bps / 1e4
         return pd.Series(net, index=idx_dates), pd.Series(turn, index=idx_dates), W
 
-    sf_net, sf_turn, W = run(oos[sel], gate)
+    sf_net, sf_turn, W = run(oos[sel], gate, ls_gate_sel)
     mom = panel["feats"][sel, :, 6].astype(np.float32)  # mom12_1 baseline, same rules/costs
-    mom_net, mom_turn, _ = run(np.where(elig, mom, np.nan), gate)
+    mom_net, mom_turn, _ = run(np.where(elig, mom, np.nan), gate, None)
     ew = pd.Series((rn * elig).sum(1) / np.maximum(elig.sum(1), 1), index=idx_dates)
     spy = pd.Series(panel["spy"]).ffill()
     spy_r = (spy.shift(-2) / spy.shift(-1) - 1).to_numpy()[sel]
@@ -584,15 +629,17 @@ def rebacktest_saved(cfg: SFConfig, panel: Dict[str, np.ndarray], scores_path: O
     elig = panel["eligible"][sel]
     rn = panel["ret_next"][sel]
     gate = _trend_gate(panel["spy"], cfg)[sel] if cfg.trend_gate else None
+    ls_gate_full = _resolve_long_short_gate_bundle(cfg, panel)
+    ls_gate_sel = ls_gate_full.slice_rows(sel) if ls_gate_full is not None else None
 
-    def run(scores, g=None):
-        gross, turn, W = backtest_scores(scores, rn, elig, cfg, g)
+    def run(scores, g=None, lsg=None):
+        gross, turn, W = backtest_scores(scores, rn, elig, cfg, g, ls_gate_bundle=lsg)
         net = gross - turn * cfg.cost_bps / 1e4
         return pd.Series(net, index=idx_dates), pd.Series(turn, index=idx_dates), W
 
-    sf_net, sf_turn, _ = run(oos[sel], gate)
+    sf_net, sf_turn, _ = run(oos[sel], gate, ls_gate_sel)
     mom = panel["feats"][sel, :, 6].astype(np.float32)
-    mom_net, mom_turn, _ = run(np.where(elig, mom, np.nan), gate)
+    mom_net, mom_turn, _ = run(np.where(elig, mom, np.nan), gate, None)
     ew = pd.Series((rn * elig).sum(1) / np.maximum(elig.sum(1), 1), index=idx_dates)
     spy = pd.Series(panel["spy"]).ffill()
     spy_r = (spy.shift(-2) / spy.shift(-1) - 1).to_numpy()[sel]
@@ -602,13 +649,18 @@ def rebacktest_saved(cfg: SFConfig, panel: Dict[str, np.ndarray], scores_path: O
         "SPY": pd.Series(np.nan_to_num(spy_r), index=idx_dates),
     }
     s_tag = f" + L/S({1 - cfg.short_ratio:.0%}/{cfg.short_ratio:.0%})" if getattr(cfg, "short_ratio", 0.0) > 0 else ""
-    tag = (" + TrendGate" if cfg.trend_gate else "") + s_tag
+    lsg_tag = " + LSGate" if getattr(cfg, "use_long_short_gate", False) else ""
+    tag = (" + TrendGate" if cfg.trend_gate else "") + s_tag + lsg_tag
     title = f"StockFormer Top{cfg.top_k}{tag} (OOS, net {cfg.cost_bps:.0f}bps)"
     out = Path(cfg.out_dir)
     table = report(sf_net, bench, cfg.out_dir, 0.0, None, title=title, bars_per_year=float(panel.get("bars_per_year", 252.0)))
     table.loc[0, "AvgTurnover"] = float(sf_turn.mean())
     table.loc[1, "AvgTurnover"] = float(mom_turn.mean())
-    suffix = ("_ls" if getattr(cfg, "short_ratio", 0.0) > 0 else "") + ("_gated" if cfg.trend_gate else "_re")
+    suffix = (
+        ("_ls" if getattr(cfg, "short_ratio", 0.0) > 0 else "")
+        + ("_lsgate" if getattr(cfg, "use_long_short_gate", False) else "")
+        + ("_gated" if cfg.trend_gate else "_re")
+    )
     table.to_csv(out / f"oos_metrics{suffix}.csv", index=False)
     return table
 
@@ -671,11 +723,15 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
             prev = json.loads(path.read_text()).get("weights", {})
         except Exception:  # noqa: BLE001
             prev = {}
-    w_prev = np.array([1.0 if prev.get(tk.replace(".", "-"), 0) > 0 or prev.get(tk, 0) > 0 else 0.0
-                       for tk in tickers])
+    w_prev = np.array([
+        float(prev.get(tk.replace(".", "-"), prev.get(tk, 0.0)))
+        for tk in tickers
+    ], dtype=np.float64)
     gate = _trend_gate(panel["spy"], cfg)[t:t + 1] if cfg.trend_gate else None
-    # rank buffer: keep previous holdings that are still within top_k * hold_buffer
-    _, _, W = _rebalance_from(s, elig, w_prev, cfg, gate)
+    ls_gate_full = _resolve_long_short_gate_bundle(cfg, panel)
+    ls_gate_row = ls_gate_full.slice_rows(np.array([t])) if ls_gate_full is not None else None
+    # rank buffer: keep previous holdings that are still within top_k * hold_buffer (unless SEC vetoed)
+    _, _, W, diag = _rebalance_from(s, elig, w_prev, cfg, gate, ls_gate_row=ls_gate_row)
     w = W[0]
     weights = {tickers[j].replace(".", "-") if "." in tickers[j] else tickers[j]: round(float(w[j]), 6)
                for j in np.argsort(-np.abs(w)) if abs(w[j]) > 1e-6}
@@ -686,6 +742,14 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
     }
     long_exp = round(float(w[w > 0].sum()), 6)
     short_exp = round(float(np.abs(w[w < 0]).sum()), 6)
+    long_vetoed_tickers = [
+        tickers[j].replace(".", "-") if "." in tickers[j] else tickers[j]
+        for j in diag.long_vetoed_indices
+    ]
+    short_resonance_tickers = [
+        tickers[j].replace(".", "-") if "." in tickers[j] else tickers[j]
+        for j in diag.short_resonance_indices
+    ]
     sig = {"date": str(panel["dates"][t]), "weights": weights,
            "long_exposure": long_exp, "short_exposure": short_exp,
            "cash": round(max(0.0, 1.0 - (long_exp + short_exp)), 6),
@@ -694,6 +758,9 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
            "use_dsa_screening_factors": bool(getattr(cfg, "use_dsa_screening_factors", False)),
            "use_sec_event_factors": bool(getattr(cfg, "use_sec_event_factors", False)),
            "use_event_weighted_loss": bool(getattr(cfg, "use_event_weighted_loss", False)),
+           "use_long_short_gate": bool(getattr(cfg, "use_long_short_gate", False)),
+           "long_vetoed_tickers": long_vetoed_tickers,
+           "short_resonance_tickers": short_resonance_tickers,
            "n_features": int(panel["feats"].shape[2]), "n_market": int(panel["market"].shape[1]),
            "top_k": cfg.top_k,
            "scores_top": {tickers[j]: round(float(s[j]), 3) for j in np.argsort(-np.nan_to_num(s, nan=-9))[:40]},
@@ -701,39 +768,36 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(sig, indent=2, ensure_ascii=False))
     print(f"Latest signal {sig['date']} -> {path}")
+    if long_vetoed_tickers or short_resonance_tickers:
+        print(
+            f"[ls-gate] live signal: long_vetoed={long_vetoed_tickers} | "
+            f"short_resonance={short_resonance_tickers}",
+            flush=True,
+        )
     for k, v in weights.items():
         print(f"  {k:<7} {v:6.2%}")
     print(f"  CASH    {sig['cash']:6.2%}")
     return sig
 
 
-def _rebalance_from(s, elig, w0, cfg, gate):
+def _rebalance_from(s, elig, w0, cfg, gate, ls_gate_row: Optional[LongShortGateBundle] = None):
     """Single rebalance starting from existing holdings w0 (for the live signal's rank buffer)."""
-    N = len(s)
-    K = cfg.top_k
-    sc = np.where(elig & np.isfinite(s), s, -np.inf)
-    order = np.argsort(-sc)
-    rank = np.empty(N, dtype=np.int64)
-    rank[order] = np.arange(N)
-    n_ok = int(np.isfinite(sc).sum())
-    k = min(K, n_ok)
-    keep = sorted([j for j in np.where(w0 > 0)[0] if np.isfinite(sc[j]) and rank[j] < K * cfg.hold_buffer],
-                  key=lambda j: rank[j])[:k]
-    chosen = list(keep)
-    for j in order[:n_ok]:
-        if len(chosen) >= k:
-            break
-        if j not in chosen:
-            chosen.append(j)
     expo = 1.0 if gate is None else float(gate[0])
     s_ratio = min(max(0.0, float(getattr(cfg, "short_ratio", 0.0))), 0.30)
-    w = np.zeros(N)
-    if chosen and expo > 0:
-        long_expo = expo * (1.0 - s_ratio) if s_ratio > 0 else expo
-        w[chosen] = long_expo / len(chosen)
-        if s_ratio > 0 and n_ok > len(chosen):
-            sk = min(max(1, int(getattr(cfg, "short_k", 10))), n_ok - len(chosen))
-            short_chosen = [j for j in order[:n_ok][::-1] if j not in chosen][:sk]
-            if short_chosen:
-                w[short_chosen] = -(expo * s_ratio) / len(short_chosen)
-    return None, None, w[None, :]
+    sk = max(1, int(getattr(cfg, "short_k", 10)))
+    gate_cfg = _build_long_short_gate_config(cfg) if ls_gate_row is not None else None
+    w, diag = select_long_short_target_weights(
+        raw_scores=s,
+        eligible_mask=elig,
+        previous_weights=w0,
+        top_k_long=cfg.top_k,
+        hold_buffer=cfg.hold_buffer,
+        gross_exposure=expo,
+        short_ratio=s_ratio,
+        short_k=sk,
+        gate_config=gate_cfg,
+        severe_negative_row=ls_gate_row.severe_negative_decay[0] if ls_gate_row is not None else None,
+        negative_governance_row=ls_gate_row.negative_governance_decay[0] if ls_gate_row is not None else None,
+        positive_catalyst_row=ls_gate_row.positive_catalyst_decay[0] if ls_gate_row is not None else None,
+    )
+    return None, None, w[None, :], diag

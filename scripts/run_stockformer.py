@@ -75,6 +75,7 @@ def build_cfg(args) -> SFConfig:
             cfg.use_sec_event_factors = bool(getattr(sf_env, "use_sec_event_factors", False))
             cfg.use_event_weighted_loss = bool(getattr(sf_env, "use_event_weighted_loss", False))
             cfg.event_loss_strength = float(getattr(sf_env, "event_loss_strength", 1.0))
+            cfg.use_long_short_gate = bool(getattr(sf_env, "use_long_short_gate", False))
     except Exception:  # noqa: BLE001
         pass
     if hw_sel:
@@ -147,6 +148,20 @@ def build_cfg(args) -> SFConfig:
         cfg.short_ratio = min(max(0.0, args.short_ratio), 0.30)
     if args.short_k:
         cfg.short_k = args.short_k
+    if args.long_short_gate:
+        cfg.use_long_short_gate = True
+    if args.no_long_short_gate:
+        cfg.use_long_short_gate = False
+    if args.long_veto_threshold is not None:
+        cfg.long_veto_severe_threshold = max(0.01, float(args.long_veto_threshold))
+    if args.short_boost_severe is not None:
+        cfg.short_boost_severe_negative = max(0.0, float(args.short_boost_severe))
+    if args.short_boost_governance is not None:
+        cfg.short_boost_governance = max(0.0, float(args.short_boost_governance))
+    if args.short_resonance_max_z is not None:
+        cfg.short_resonance_max_zscore = float(args.short_resonance_max_z)
+    if args.short_block_catalyst is not None:
+        cfg.short_block_catalyst_threshold = max(0.01, float(args.short_block_catalyst))
     if args.years:
         cfg.test_years = [int(y) for y in args.years.split(",")]
     if args.out_dir:
@@ -311,6 +326,21 @@ def main() -> None:
     ap.add_argument("--gate-exposure", type=float, help="exposure when trend gate is off (default 0.0)")
     ap.add_argument("--short-ratio", type=float, help="optional short exposure ratio (hard-capped at 0.30)")
     ap.add_argument("--short-k", type=int, help="number of short positions when short-ratio > 0")
+    ap.add_argument(
+        "--long-short-gate",
+        action="store_true",
+        help="enable SEC long landmine veto + short resonance boost + anti-squeeze guard",
+    )
+    ap.add_argument(
+        "--no-long-short-gate",
+        action="store_true",
+        help="disable SEC long-short eligibility gate",
+    )
+    ap.add_argument("--long-veto-threshold", type=float, help="SEC severe-negative threshold for long veto (default: 0.55)")
+    ap.add_argument("--short-boost-severe", type=float, help="short resonance boost for SEC severe-negative (default: 1.00)")
+    ap.add_argument("--short-boost-governance", type=float, help="short resonance boost for governance risk (default: 0.50)")
+    ap.add_argument("--short-resonance-max-z", type=float, help="max model z-score allowed for short boost (default: 0.0)")
+    ap.add_argument("--short-block-catalyst", type=float, help="SEC positive catalyst threshold to block shorting (default: 1.50)")
     ap.add_argument("--years", help="comma-separated OOS test years")
     ap.add_argument("--out-dir", help="override output directory")
     ap.add_argument(
@@ -398,7 +428,8 @@ def main() -> None:
         f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} M={panel['market'].shape[1]} "
         f"sentiment={cfg.effective_sentiment_mode()} dsa_screening={'on' if cfg.use_dsa_screening_factors else 'off'} "
         f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} "
-        f"event_loss={'on(x' + str(cfg.event_loss_strength) + ')' if cfg.use_event_weighted_loss else 'off'} | "
+        f"event_loss={'on(x' + str(cfg.event_loss_strength) + ')' if cfg.use_event_weighted_loss else 'off'} "
+        f"ls_gate={'on' if cfg.use_long_short_gate else 'off'} | "
         f"Model(d={cfg.d_model}, L={cfg.t_layers}+{cfg.x_layers}, H={cfg.heads}, "
         f"lb={cfg.lookback}, B={cfg.batch_dates}, ens={cfg.ensemble}, dp={cfg.multi_gpu})",
         flush=True,
