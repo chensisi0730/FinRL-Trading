@@ -130,6 +130,8 @@ class StockFormerSettings(BaseSettings):
     sentiment_mode: str = "dsa"  # off | dsa | news | all
     use_dsa_screening_factors: bool = False
     use_sec_event_factors: bool = False
+    use_event_weighted_loss: bool = False
+    event_loss_strength: float = 1.0
 
     class Config:
         env_prefix = "SF_"

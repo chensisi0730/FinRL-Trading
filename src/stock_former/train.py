@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from .config import SFConfig
+from .event_weighted_loss import compute_stockformer_training_loss
 from .model import StockFormer
 
 
@@ -223,6 +224,12 @@ class GPUPanel:
         self.has_y = torch.from_numpy(np.isfinite(panel["y_main"]) & panel["eligible"]).to(device)
         self.has_y_aux = torch.from_numpy(np.isfinite(panel["y_aux"]) & panel["eligible"]).to(device)
         self.elig = torch.from_numpy(panel["eligible"]).to(device)
+        raw_event_weights = panel.get("event_loss_weights")
+        self.event_weights: Optional[torch.Tensor] = (
+            torch.from_numpy(raw_event_weights.astype(np.float32, copy=False)).to(device)
+            if raw_event_weights is not None
+            else None
+        )
         self.D, self.N, self.F = self.feats.shape
         self.M = self.market.shape[1]
 
@@ -331,9 +338,24 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gp.device.type == "cuda"):
                     s, a = fwd(x, keep, gp.market[t])
                 y, ya = gp.y[t], gp.y_aux[t]
-                loss = (-_masked_ic(s.float(), y, m_y).mean()
-                        + cfg.listnet_weight * _listnet(s.float(), y, m_y).mean() / math.log(gp.N)
-                        + cfg.aux_weight * -_masked_ic(a.float(), ya, m_a).mean()) / accum
+                batch_event_weights = (
+                    gp.event_weights[t]
+                    if (getattr(cfg, "use_event_weighted_loss", False) and gp.event_weights is not None)
+                    else None
+                )
+                loss = compute_stockformer_training_loss(
+                    main_scores=s.float(),
+                    aux_scores=a.float(),
+                    main_targets=y,
+                    aux_targets=ya,
+                    main_mask=m_y,
+                    aux_mask=m_a,
+                    listnet_weight=cfg.listnet_weight,
+                    aux_weight=cfg.aux_weight,
+                    num_stocks=gp.N,
+                    event_weights=batch_event_weights,
+                    bottom_tail_ratio=float(getattr(cfg, "event_loss_bottom_tail_ratio", 0.30)),
+                ) / accum
                 loss.backward()
                 loss_sum += loss.detach()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -671,6 +693,7 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
            "sentiment_mode": cfg.effective_sentiment_mode(),
            "use_dsa_screening_factors": bool(getattr(cfg, "use_dsa_screening_factors", False)),
            "use_sec_event_factors": bool(getattr(cfg, "use_sec_event_factors", False)),
+           "use_event_weighted_loss": bool(getattr(cfg, "use_event_weighted_loss", False)),
            "n_features": int(panel["feats"].shape[2]), "n_market": int(panel["market"].shape[1]),
            "top_k": cfg.top_k,
            "scores_top": {tickers[j]: round(float(s[j]), 3) for j in np.argsort(-np.nan_to_num(s, nan=-9))[:40]},

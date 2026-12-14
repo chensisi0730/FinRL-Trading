@@ -246,8 +246,8 @@ class NewsSentimentCache:
                     r["title"],
                     summary,
                     r.get("url", "") or "",
+                    r["article_id"],  # 绑定顺序必须与 SQL 占位符一致：title/summary/url/article_id/长度
                     len(summary),
-                    r["article_id"],
                 )
             )
         if not payload:

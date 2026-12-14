@@ -258,6 +258,10 @@ class SFConfig:
     feat_noise: float = 0.05
     listnet_weight: float = 0.5
     aux_weight: float = 0.3
+    use_event_weighted_loss: bool = False       # toggle: weight IC/ListNet gradients by causal SEC events
+    event_loss_strength: float = 1.0            # global multiplier for SEC event boost above baseline 1.0
+    event_loss_max_weight: float = 4.0          # hard upper bound per sample to prevent gradient spikes
+    event_loss_bottom_tail_ratio: float = 0.30  # bottom-tail ListNet share (aligns with 30% short cap)
     ensemble: int = 3                  # seeds per fold, averaged at inference
     seed: int = 7
     device: str = "cuda"

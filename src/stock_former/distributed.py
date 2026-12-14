@@ -34,6 +34,7 @@ from torch.distributed.fsdp import (
 from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 
 from .config import SFConfig
+from .event_weighted_loss import compute_stockformer_training_loss
 from .model import Block, StockFormer
 
 
@@ -116,7 +117,7 @@ def _fsdp_val_ic(fsdp_model: FSDP, gp, val_idx: np.ndarray, cfg: SFConfig, world
 
 def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Path]:
     """Train a 1B~10B+ StockFormer across multi-GPU FSDP ranks and save rank-0 checkpoint."""
-    from .train import GPUPanel, _listnet, _masked_ic, set_seed
+    from .train import GPUPanel, set_seed
 
     rank, local_rank, world_size = init_distributed()
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
@@ -251,10 +252,23 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
                     s, a = fsdp_model(x, keep, gp.market[t])
                     s_f, a_f = s.float(), a.float()
                     y, ya = gp.y[t], gp.y_aux[t]
-                    loss = (
-                        -_masked_ic(s_f, y, m_y).mean()
-                        + cfg.listnet_weight * _listnet(s_f, y, m_y).mean() / math.log(gp.N)
-                        + cfg.aux_weight * -_masked_ic(a_f, ya, m_a).mean()
+                    batch_event_weights = (
+                        gp.event_weights[t]
+                        if (getattr(cfg, "use_event_weighted_loss", False) and gp.event_weights is not None)
+                        else None
+                    )
+                    loss = compute_stockformer_training_loss(
+                        main_scores=s_f,
+                        aux_scores=a_f,
+                        main_targets=y,
+                        aux_targets=ya,
+                        main_mask=m_y,
+                        aux_mask=m_a,
+                        listnet_weight=cfg.listnet_weight,
+                        aux_weight=cfg.aux_weight,
+                        num_stocks=gp.N,
+                        event_weights=batch_event_weights,
+                        bottom_tail_ratio=float(getattr(cfg, "event_loss_bottom_tail_ratio", 0.30)),
                     ) / accum
                     loss.backward()
                     loss_acc += float(loss.detach().item())

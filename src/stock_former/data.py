@@ -387,4 +387,26 @@ def load_panel(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]:
             sqlite_path=Path(cfg.data_dir) / "news_sentiment_cache.sqlite",
         ),
     )
+    if bool(getattr(cfg, "use_event_weighted_loss", False)):
+        from .event_weighted_loss import EventLossWeightConfig, build_event_loss_weight_matrix
+
+        weight_cfg = EventLossWeightConfig(
+            enabled=True,
+            strength=float(getattr(cfg, "event_loss_strength", 1.0)),
+            max_weight=float(getattr(cfg, "event_loss_max_weight", 4.0)),
+            bottom_tail_ratio=float(getattr(cfg, "event_loss_bottom_tail_ratio", 0.30)),
+        )
+        event_weights = build_event_loss_weight_matrix(
+            panel=panel,
+            sec_cache_path=sec_cache_path,
+            weight_config=weight_cfg,
+            auto_build_fn=lambda: build_sec_event_cache_for_panel(
+                panel_dates=panel["dates"],
+                panel_tickers=panel["tickers"],
+                cache_path=sec_cache_path,
+                sqlite_path=Path(cfg.data_dir) / "news_sentiment_cache.sqlite",
+            ),
+        )
+        if event_weights is not None:
+            panel["event_loss_weights"] = event_weights
     return panel

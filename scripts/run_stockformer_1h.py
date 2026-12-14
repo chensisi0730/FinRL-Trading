@@ -60,6 +60,8 @@ def build_1h_cfg(args) -> SFConfig:
     sent_mode = "dsa"
     use_dsa_screening = False
     use_sec_events = False
+    use_event_loss = False
+    event_loss_strength = 1.0
     try:
         from src.config.settings import get_config
 
@@ -71,6 +73,8 @@ def build_1h_cfg(args) -> SFConfig:
             sent_mode = str(sf_env.sentiment_mode)
             use_dsa_screening = bool(getattr(sf_env, "use_dsa_screening_factors", False))
             use_sec_events = bool(getattr(sf_env, "use_sec_event_factors", False))
+            use_event_loss = bool(getattr(sf_env, "use_event_weighted_loss", False))
+            event_loss_strength = float(getattr(sf_env, "event_loss_strength", 1.0))
     except Exception:  # noqa: BLE001
         pass
 
@@ -79,6 +83,8 @@ def build_1h_cfg(args) -> SFConfig:
     cfg.sentiment_mode = sent_mode
     cfg.use_dsa_screening_factors = use_dsa_screening
     cfg.use_sec_event_factors = use_sec_events
+    cfg.use_event_weighted_loss = use_event_loss
+    cfg.event_loss_strength = event_loss_strength
 
     if args.raw_1h_dir:
         cfg.raw_1h_dir = args.raw_1h_dir
@@ -146,6 +152,16 @@ def build_1h_cfg(args) -> SFConfig:
         cfg.use_sec_event_factors = True
     if args.no_sec_events:
         cfg.use_sec_event_factors = False
+    if args.event_weighted_loss:
+        cfg.use_event_weighted_loss = True
+    if args.no_event_weighted_loss:
+        cfg.use_event_weighted_loss = False
+    if args.event_loss_strength is not None:
+        cfg.event_loss_strength = max(0.0, float(args.event_loss_strength))
+    if args.event_loss_max_weight is not None:
+        cfg.event_loss_max_weight = max(1.0, float(args.event_loss_max_weight))
+    if args.event_loss_bottom_ratio is not None:
+        cfg.event_loss_bottom_tail_ratio = min(max(0.0, float(args.event_loss_bottom_ratio)), 0.50)
     if args.short_ratio is not None:
         cfg.short_ratio = min(max(0.0, args.short_ratio), 0.30)
     if args.short_k:
@@ -219,6 +235,31 @@ def main() -> None:
         "--no-sec-events",
         action="store_true",
         help="disable dedicated SEC EDGAR event channels",
+    )
+    ap.add_argument(
+        "--event-weighted-loss",
+        action="store_true",
+        help="enable SEC event-weighted IC + bidirectional ListNet training loss",
+    )
+    ap.add_argument(
+        "--no-event-weighted-loss",
+        action="store_true",
+        help="disable event-weighted training loss (uniform baseline)",
+    )
+    ap.add_argument(
+        "--event-loss-strength",
+        type=float,
+        help="global multiplier for SEC event loss boost (default: 1.0)",
+    )
+    ap.add_argument(
+        "--event-loss-max-weight",
+        type=float,
+        help="hard upper cap on per-stock event weight (default: 4.0)",
+    )
+    ap.add_argument(
+        "--event-loss-bottom-ratio",
+        type=float,
+        help="bottom-tail ListNet share for short/landmine ranking (default: 0.30, max: 0.50)",
     )
 
     # Architecture & training overrides
@@ -335,7 +376,8 @@ def main() -> None:
             f"Panel-1H: D={len(panel['dates'])} ({panel['dates'][0]} .. {panel['dates'][-1]}) "
             f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} M={panel['market'].shape[1]} "
             f"sentiment={cfg.effective_sentiment_mode()} dsa_screening={'on' if cfg.use_dsa_screening_factors else 'off'} "
-            f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} | "
+            f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} "
+            f"event_loss={'on(x' + str(cfg.event_loss_strength) + ')' if cfg.use_event_weighted_loss else 'off'} | "
             f"Model(d={cfg.d_model}, L={cfg.t_layers}+{cfg.x_layers}, H={cfg.heads}, "
             f"lb={cfg.lookback}/p={cfg.patch}, B={cfg.batch_dates}x{cfg.grad_accum})",
             flush=True,
