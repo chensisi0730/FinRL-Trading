@@ -669,6 +669,8 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
            "cash": round(max(0.0, 1.0 - (long_exp + short_exp)), 6),
            "model": "stock_former_v1", "hw_profile": cfg.hw_profile,
            "sentiment_mode": cfg.effective_sentiment_mode(),
+           "use_dsa_screening_factors": bool(getattr(cfg, "use_dsa_screening_factors", False)),
+           "use_sec_event_factors": bool(getattr(cfg, "use_sec_event_factors", False)),
            "n_features": int(panel["feats"].shape[2]), "n_market": int(panel["market"].shape[1]),
            "top_k": cfg.top_k,
            "scores_top": {tickers[j]: round(float(s[j]), 3) for j in np.argsort(-np.nan_to_num(s, nan=-9))[:40]},

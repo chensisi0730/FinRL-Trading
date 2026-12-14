@@ -233,6 +233,38 @@ class NewsSentimentCache:
             conn.commit()
             return max(cur.rowcount, 0)
 
+    def refresh_raw_content(self, rows: Iterable[Dict[str, Any]]) -> int:
+        """用更丰富的正文/摘要覆盖已有行（幂等补抓，例如事后补抓 8-K 新闻稿正文）。
+
+        只在新 summary 更长时才更新，因此可以反复调用而不会把已抓到的正文覆盖成空。
+        """
+        payload = []
+        for r in rows:
+            summary = r.get("summary", "") or ""
+            payload.append(
+                (
+                    r["title"],
+                    summary,
+                    r.get("url", "") or "",
+                    len(summary),
+                    r["article_id"],
+                )
+            )
+        if not payload:
+            return 0
+        with self._lock, self._connect() as conn:
+            cur = conn.executemany(
+                """
+                UPDATE articles
+                   SET title = ?, summary = ?, url = ?
+                 WHERE article_id = ?
+                   AND (summary IS NULL OR length(summary) < ?)
+                """,
+                payload,
+            )
+            conn.commit()
+            return max(cur.rowcount, 0)
+
     def update_scores(self, scored_rows: Iterable[Dict[str, Any]], model_name: str) -> int:
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         payload = []

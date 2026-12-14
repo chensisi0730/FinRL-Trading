@@ -128,6 +128,8 @@ class StockFormerSettings(BaseSettings):
     hw_profile: str = "auto"           # auto | 5090 | pro5000 | h100x4
     use_sentiment_factors: bool = False
     sentiment_mode: str = "dsa"  # off | dsa | news | all
+    use_dsa_screening_factors: bool = False
+    use_sec_event_factors: bool = False
 
     class Config:
         env_prefix = "SF_"

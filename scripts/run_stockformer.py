@@ -71,6 +71,8 @@ def build_cfg(args) -> SFConfig:
                 hw_sel = sf_env.hw_profile
             cfg.use_sentiment_factors = bool(sf_env.use_sentiment_factors)
             cfg.sentiment_mode = str(sf_env.sentiment_mode)
+            cfg.use_dsa_screening_factors = bool(getattr(sf_env, "use_dsa_screening_factors", False))
+            cfg.use_sec_event_factors = bool(getattr(sf_env, "use_sec_event_factors", False))
     except Exception:  # noqa: BLE001
         pass
     if hw_sel:
@@ -121,6 +123,14 @@ def build_cfg(args) -> SFConfig:
     if args.sentiment is not None:
         cfg.sentiment_mode = args.sentiment
         cfg.use_sentiment_factors = args.sentiment != "off"
+    if args.with_dsa_screening:
+        cfg.use_dsa_screening_factors = True
+    if args.no_dsa_screening:
+        cfg.use_dsa_screening_factors = False
+    if args.with_sec_events:
+        cfg.use_sec_event_factors = True
+    if args.no_sec_events:
+        cfg.use_sec_event_factors = False
     if args.short_ratio is not None:
         cfg.short_ratio = min(max(0.0, args.short_ratio), 0.30)
     if args.short_k:
@@ -240,6 +250,26 @@ def main() -> None:
     ap.add_argument("--with-sentiment", action="store_true", help="enable sentiment factors (uses SF_SENTIMENT_MODE or dsa)")
     ap.add_argument("--no-sentiment", action="store_true", help="disable sentiment factors (20+6 baseline)")
     ap.add_argument("--with-news", action="store_true", help="alias for --sentiment all")
+    ap.add_argument(
+        "--with-dsa-screening",
+        action="store_true",
+        help="append 18 ZhuLinsen/daily_stock_analysis screening & quant strategy factors",
+    )
+    ap.add_argument(
+        "--no-dsa-screening",
+        action="store_true",
+        help="disable DSA screening strategy factors",
+    )
+    ap.add_argument(
+        "--with-sec-events",
+        action="store_true",
+        help="append 8 dedicated SEC EDGAR 8-K/6-K event-conditioning channels",
+    )
+    ap.add_argument(
+        "--no-sec-events",
+        action="store_true",
+        help="disable dedicated SEC EDGAR event channels",
+    )
     ap.add_argument("--trend-gate", action="store_true", help="scale equity exposure when SPY < MA200")
     ap.add_argument("--gate-exposure", type=float, help="exposure when trend gate is off (default 0.0)")
     ap.add_argument("--short-ratio", type=float, help="optional short exposure ratio (hard-capped at 0.30)")
@@ -329,7 +359,8 @@ def main() -> None:
     print(
         f"Panel: D={len(panel['dates'])} ({panel['dates'][0]}..{panel['dates'][-1]}) "
         f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} M={panel['market'].shape[1]} "
-        f"sentiment={cfg.effective_sentiment_mode()} | "
+        f"sentiment={cfg.effective_sentiment_mode()} dsa_screening={'on' if cfg.use_dsa_screening_factors else 'off'} "
+        f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} | "
         f"Model(d={cfg.d_model}, L={cfg.t_layers}+{cfg.x_layers}, H={cfg.heads}, "
         f"lb={cfg.lookback}, B={cfg.batch_dates}, ens={cfg.ensemble}, dp={cfg.multi_gpu})",
         flush=True,

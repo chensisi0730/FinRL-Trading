@@ -40,7 +40,10 @@ python3 scripts/run_top20_backtest_and_ib_paper.py --cancel-all      # 撤销全
 - **`ib_insync` 不在 requirements.txt**，但 `src/trading/ib_manager.py` 和 `scripts/backfill_1h_from_ib.py` 依赖它。改 IB 相关代码前先 `pip install ib_insync`。
 - **两套 import 风格并存**：`deploy.sh` 内嵌脚本和 `scripts/` 用 `from src.xxx import ...`（需仓库根在 path 上）；`python3 src/main.py` 则把 `src/` 插入 sys.path，用 `from config.settings import ...`。Docker 通过 `PYTHONPATH=/app/src:/app` 同时支持两者。
 - **数据目录需先下载才存在**：`data/fmp_daily/{SYMBOL}_daily.csv`（名字带 fmp 但实际由 deploy.sh 从 Yahoo 下载），列为 `date,open,high,low,close,volume`；`data/top20_10y/` 由 `scripts/download_top20_marketcap_10y.py` 生成。
+- **历史事件数据（SEC EDGAR 8-K/6-K）**：`scripts/fetch_edgar_8k.py` 走官方免费接口拉 2004 年至今的重大事件公告（实测 266,642 条 / 864 家，面板 499/499 覆盖），写入 `data/stock_former/news_sentiment_cache.sqlite`（`source='sec_edgar_8k'`，item 编号规则打分，不调大模型）。必须带 `User-Agent`（`SEC_USER_AGENT`）且 ≤10 请求/秒；`data.sec.gov` 只给最近约 1000 条，**必须顺 `filings.files[]` 拉 `-submissions-00N.json` 历史归档才能覆盖 20 年**；`acceptanceDateTime` 名义是 `Z` 实为美东时间。三个坑：① 成分股表是快照表（止于 2026-04-17），**不能拿它当申报日期窗口**（会把 BUD 这类窄窗口代码的事件全筛掉），默认已关闭；② 官方 ticker→CIK 会把 XOM 指到新设控股壳，走 `ticker_cik_override.csv`；③ 外国 ADR（ASML/BP/BUD…）只报 6-K，要加 `--include-6k`。
 - **模拟盘安全护栏**：deploy.sh paper 模式无 `.env` 直接报错退出，且拒绝非 paper 账户；IB 端口 4002（IB Gateway 模拟）/ 7497（TWS 模拟）视为 paper。下单前先用 `--dry-run`（deploy.sh）或默认预览模式（scripts）。
+- **IB 期货不能用 `Stock(SMART)`**：必须 `Future(symbol, exchange=<CME/CBOT/NYMEX/COMEX>, lastTradeDateOrContractMonth=YYYYMM)`，空交易所查询合约链最可靠但返回的合约可能挂 QBALGO，需回写真实清算所。期货试单/体检用独立脚本 `scripts/ib_futures_trade.py`（check/quote/order/positions/close，默认 dry-run + `--max-qty 5`），不要去改只做股票的 `src/trading/ib_manager.py`。
+- **本机（Linux）IB Gateway 的 API 端口是 4000 不是 4002**：`~/Jts/jts.ini` 里 `LocalServerPort=4000`、`ApiOnly=true`、`[Logon] tradingMode=p`（模拟盘）。`scripts/ensure_ib_gateway.sh` 是 macOS 专用（`/Users/css` 硬编码 + `open -a` + IBC），在本机用不上；直接 `cd ~/ibgateway && nohup ./ibgateway &`（Gateway 10.53）后需人工登录，端口监听 ≠ 已登录。
 - `src/main.py` 的所有子命令都会 ImportError：模块级 `from utils.logging_utils import setup_logging`（该文件不存在），且 `trade`/`backtest`/`data` 子命令导入的 `main()` 在对应模块中并不存在。面板只能用 `streamlit run src/web/app.py`；实盘/回测改用 `scripts/` 或直接运行对应模块。
 - `python3 src/main.py trade` 的替代入口：`src/trading/trade_executor.py` 的 `if __name__ == "__main__"` 块（读 `data/ml_weights.csv`），且 `create_trade_executor_from_env()` 默认 `TRADING_BROKER=ib`。
 - `docs/trading_calendar_guide.md` 是 **GBK 编码**，UTF-8 直接读会乱码（`iconv -f GBK -t UTF-8` 查看）。
@@ -96,14 +99,32 @@ $PY scripts/run_stockformer.py execute --dry-run --budget 100000 --ib-port 4002
 
 ```
 OPENAI_API_KEY=<在 .env 里填，禁止写进任何被 git 跟踪的文件>
-OPENAI_BASE_URL=https://cline.ssdsadasfdasf.xyz/v1
-OPENAI_MODEL=qwen3.8
+<!-- OPENAI_BASE_URL=https://cline2.ssdsadasfdasf.xyz/v1
+OPENAI_MODEL=qwen3.8 -->
+
+OPENAI_BASE_URL=http://192.168.8.105:8082/v1
+OPENAI_MODEL=glm-5.3-flash
+
 OPENAI_REQUEST_TIMEOUT=45
 ```
 
-以上模型配置用来跑本地模型（新闻情绪打分、盘前新闻排雷）。
+以上模型配置用来跑本地模型（新闻情绪打分、盘前新闻排雷）,
+https://github.com/chensisi0730/daily_stock_analysis.git
+https://github.com/chensisi0730/Financial-API
+https://github.com/ZhuLinsen/daily_stock_analysis
+以上是带新闻情绪打分的仓库和同花顺官方 A股金融数据服务的仓库, 尽量使用这个仓库的代码来训练策略模型和扩充数据
 
-变量命名要用全名，容易理解。
+1. 美股长历史文本情绪（补齐 2010–2026）
+不要靠实时 RSS 慢慢爬，分三段拼接最省时间：
+1999–2023 底（免费开源，最快）：直接下载学术界常用的 FNSPID（Financial News and Stock Price Integration Dataset，金融新闻与股价整合数据集，HuggingFace 开源，约 297 万条美股新闻，已按股票代码和时间戳对齐）。先按标普 500 历史成分股过滤，再灌入 news_sentiment_cache.sqlite。
+
+20 年+ 高信噪比事件（官方免费）：SEC EDGAR 8-K（美国证监会重大事件公告），通过官方免费接口拉取每家公司历年 8-K 摘要（财报超预期、并购、高管变动、诉讼），无版权问题、覆盖全历史且事件驱动信号远强于普通财经水文。
+2024–至今（衔接实盘）：
+免费方案：GDELT（全球事件与新闻数据库，2015 至今全量）+ 现有 build_news_sentiment_features.py 的 Google/Yahoo 分窗拉取；
+付费/低成本 API：FMP（你仓库已有 FMPFetcher）、Polygon 或 Finnhub 历史新闻接口；
+社交情绪（Reddit 散户情绪）：用 Arctic Shift（Reddit 历史归档）拉取 r/wallstreetbets 与 r/stocks 近 5 年帖子按股票代码聚合，只建议用于近 2–3 年微调（Fine-tuning）或风控。
+
+变量命名要用英文全名，容易理解。
 
 本地有5090 32G , PRO5000 72G, 4卡H100 80G的三个电脑,
 目前可以训练和微调的策略模型是StockFormer（本项目横截面选股变换器神经网络）,探索使用强化学习的模型来训练.每次回答后需要检查是否需要写入readme_zh.md ,

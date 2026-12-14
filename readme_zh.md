@@ -101,6 +101,47 @@ launchctl load ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
 launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
 ```
 
+### 7. IB 期货手工试单与权限体检（`scripts/ib_futures_trade.py`）
+
+股票用 `Stock(SMART)`，期货必须是「真实清算所 + 合约月份」，两者不能混用，
+所以这个脚本**独立于 `src/trading/ib_manager.py`**（后者只做股票，改它会把期货合约塞进股票主链路）。
+
+```bash
+PY=/home/css/miniconda3/bin/python3
+
+# 1) 五项体检（合约链 / 行情订阅 / 历史深度 / 一手保证金 / 账户资金），不下单
+$PY scripts/ib_futures_trade.py check --symbol MES
+
+# 2) 报价 + 保证金/佣金/杠杆预估
+$PY scripts/ib_futures_trade.py quote --symbol MES
+
+# 3) 试单：默认 dry-run 只打印计划
+$PY scripts/ib_futures_trade.py order --symbol MES --side buy --qty 1
+
+# 4) 真下单（一手微型标普，限价让 0.5% 保证成交）
+$PY scripts/ib_futures_trade.py order --symbol MES --side buy --qty 1 \
+    --order-type limit --limit-offset-pct 0.5 --execute
+
+# 5) 看持仓 → 平仓（平仓同样默认 dry-run）
+$PY scripts/ib_futures_trade.py positions --symbol MES
+$PY scripts/ib_futures_trade.py close --symbol MES --execute
+```
+
+- **端口自动探测**：优先读 `~/Jts/jts.ini` 的 `LocalServerPort`（本机实测是 **4000**，不是常见的 4002），
+  并用同文件 `[Logon] tradingMode`（`p`=paper 模拟盘 / `l`=live 实盘）判断是不是真钱账户；
+  非模拟盘必须显式加 `--allow-live`。
+- **安全护栏**：`order`/`close` 不加 `--execute` 一律 dry-run；`--max-qty` 默认 5 张，防止手滑。
+- **先拿微型合约练手**：`MES`（微型标普，乘数 5 美元/点，1 张保证金约 1.5k）、`MNQ`、`MYM`、`M2K`、`MGC`、`MCL`。
+  标准合约 `ES`/`NQ` 一张保证金 1.5~3 万美元，别拿来试单。
+- **期货与股票的四个关键差异**：① 没有「股」，`--qty` 是合约张数（contracts）；
+  ② 可以做空，直接 `sell` 开仓，不需要借券（no borrow）；③ 有到期日，不能持有到第一通知日（first notice day），
+  脚本默认「距到期不足 10 天自动跳下一月」（`--days-before-expiry`）；
+  ④ 交易时段是 Globex 近 23 小时（周日至周五 18:00–17:00 美东），不是 9:30–16:00。
+- **关于「先交易才能开放更多数据」**：IB 的历史数据深度**不由交易量决定**，由「市场数据订阅（Market Data Subscription）」
+  和「合约链保留期（约 2 年）」决定；但确实有两条真实的联动：① 当月佣金达到豁免门槛后，
+  非专业用户的行情订阅费可被豁免（相当于长期免费拿到该市场数据）；② 空账户/新账户的部分实时数据包需要先订阅才可用。
+  所以「先下一笔」的正确价值是：**验证期货权限真的通了 + 产生佣金触发行情费豁免**，而不是解锁 20 年历史。
+
 ---
 
 ## 二、10 年历史回测与手动模拟盘调仓命令
@@ -188,6 +229,60 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
      /home/css/miniconda3/bin/python3 scripts/fix_futures_roll_adjustment.py
      ```
 
+6. **下载期货连续合约 20 年日线（`scripts/download_futures_daily_20y.py`）**
+
+   ```bash
+   # 全部 33 个品种，默认 2000-01-01 起（日线，Yahoo 数据源，不需要 IB 网关）
+   /home/css/miniconda3/bin/python3 scripts/download_futures_daily_20y.py
+
+   # 只下主力 8 个品种 / 指定区间 / 全量重建 / 走本地代理
+   /home/css/miniconda3/bin/python3 scripts/download_futures_daily_20y.py --symbols ES,NQ,CL,GC,ZN,HG,SI,ZC
+   /home/css/miniconda3/bin/python3 scripts/download_futures_daily_20y.py --start 2006-01-01
+   /home/css/miniconda3/bin/python3 scripts/download_futures_daily_20y.py --fresh
+   /home/css/miniconda3/bin/python3 scripts/download_futures_daily_20y.py --proxy http://127.0.0.1:7890
+   ```
+
+   - **与 IB 脚本的本质区别**：完全走 Yahoo（`ES=F` 这类连续合约），**不依赖 IB Gateway**，所以不受「合约定义只保留 2 年」和 pacing 限流约束，能直接拿到 20 年以上日线。
+   - **实测覆盖（2026-12）**：33 个品种全部下载成功，共 178177 行。满 20 年（≥4500 行）的有 **24 个**：ES/NQ/YM/CL/NG/RB/HO/BZ/GC/SI/HG/PL/ZB/ZN/ZF/ZT/ZC/ZS/ZW/ZM/KE/ZO/LE/HE；历史不足的 9 个是上市较晚——RTY（2017-07）、MES/MNQ/MYM/M2K（2019-05）、MGC（2010-10）、UB（2010-01）、TN（2010-10）、LBR（2022-08）。`MHG`/`MBT`/`MET` 在 Yahoo 只有 1 行无效数据，`DA` 返回 404，已从默认清单剔除。
+   - **⚠️ 未做换月复权（roll adjustment），这是最重要的一条**：Yahoo 连续合约是「拼接但未复权」，用 `ES=F / SPX` 基差逐年对照实测（2000 年 1.016、2015 年 0.994、2026 年 1.000）证明它始终是原始近月价，没有向后复权。因此**禁止直接使用 `close`/`adj_close` 的价格水平**做回归或排序，只应用收益率、21/63 日动量（跳空被摊薄）或自行比率回填。`adj_close` 列等于 `close`，仅为保持与 `data.py` 的列契约一致，不代表已复权。
+   - **跳空严重程度**：股指类（ES/NQ/YM/RTY）换月窗口效应实测 0.99~1.01 倍，几乎可忽略；能源与农产品（CL/NG/ZC/ZS）升贴水大，跳空更明显，做这些品种的特征时务必只用动量。反面证据：`CL` 序列最低价 `-37.63`（2020-04-20 WTI 负油价），说明保留的是原始结算价。
+   - **日历对齐**：期货含周日夜盘与节假日电子盘，行数（约 6600）多于股票日线（5029）。实测与股票日历交集占比 **99.9%**，但下游仍须 `reindex` 到股票交易日历再 `ffill(limit=3)`，参考 `src/stock_former/data.py` 中 SPY 的处理。
+   - **用途定位**：期货只能进 `market` 通道（市场状态），**不能当个股特征塞进 `feats`**——`feats` 做的是每天 499 只股票的横截面 z-score，期货 24 小时交易、合约乘数不同、与股票不构成同一可比横截面，混进去会污染排序。
+
+7. **下载 SEC EDGAR 8-K / 6-K 重大事件公告（`scripts/fetch_edgar_8k.py`，2004 年至今、官方免费、零大模型成本）**
+
+   ```bash
+   # 冒烟测试（3 只票，只统计不写库；探针运行只写 run_summary_probe.json，不会覆盖正式汇总）
+   /home/css/miniconda3/bin/python3 scripts/fetch_edgar_8k.py --tickers AAPL,KO,MSFT --start 2015-01-01 --dry-run
+
+   # 正式全量：标普 500 历史成分股 ∪ StockFormer 面板，含外国发行人的 6-K，2004 年至今
+   /home/css/miniconda3/bin/python3 scripts/fetch_edgar_8k.py --start 2004-01-01 --include-6k
+
+   # 只装 ticker→CIK 映射表，先看覆盖率（不下载任何公告）
+   /home/css/miniconda3/bin/python3 scripts/fetch_edgar_8k.py --map-only
+
+   # 增量补抓：只跑 CSV 里「一条记录都没有」的代码
+   /home/css/miniconda3/bin/python3 scripts/fetch_edgar_8k.py --start 2004-01-01 --include-6k --only-missing
+
+   # 抓 EX-99 新闻稿正文，并留空分数交给 qwen3.8 打分（只建议近 2–3 年，正文抓取请求量大）
+   /home/css/miniconda3/bin/python3 scripts/fetch_edgar_8k.py --start 2024-01-01 --fetch-text --text-items 2.02,8.01 --no-rule-score
+   /home/css/miniconda3/bin/python3 scripts/build_news_sentiment_features.py --skip-fetch
+   ```
+
+   - **为什么选 8-K**：8-K（Current Report，重大事件即时报告）是美股**唯一强制、结构化、免费**的事件披露渠道，事件发生后 4 个交易日内必须申报，且申报头部自带 **item 编号**（`2.02` 经营业绩、`2.01` 并购完成、`5.02` 高管变动、`1.03` 破产、`4.02` 财务重述、`3.01` 退市通知……）。**item 编号本身就是事件标签**，所以规则打分不需要大模型、零 token 成本，也没有版权问题。
+   - **为什么还要 6-K**：6-K（Report of Foreign Private Issuer，外国私人发行人报告）是 ASML / AZN / BP / BTI / BUD / CCEP 这类 ADR 的披露表单，它们**只报 6-K 不报 8-K**；不开 `--include-6k` 这些公司 20 年里一条事件都没有。6-K 没有 item 编号，统一按中性事件 `foreign_6k` 入档（有 6.6 万条）。
+   - **数据链路（全部官方接口）**：`company_tickers.json`（代码→CIK）→ 已退市代码用 EDGAR 公司检索 Atom 兜底 → `data.sec.gov/submissions/CIK##########.json`（仅含最近约 1000 条）→ 再顺 `filings.files[]` 继续拉 `-submissions-00N.json` 历史归档，**不拉归档文件就只能覆盖最近 5–8 年**。
+   - **实测（2026-12，`--start 2004-01-01 --include-6k`）**：股票池 = 标普 500 历史 983 ∪ 面板 499 = **1124 个代码** → **866 家**解析出 CIK（258 个未解析，多为 2010 年前退市、EDGAR 已无代码记录，可写 `ticker_cik_override.csv` 人工补全）→ **864 家**命中，共 **266642 条**（8-K 200975 + 6-K 65667），2004–2026 每年 8400–13400 条；训练面板覆盖 **499/499**。落 `edgar_8k_filings.csv`（64 MB）并写入 `news_sentiment_cache.sqlite`（`source='sec_edgar_8k'`、`model='edgar_8k_items_rule_v1'`，库 309 MB）。全程 2361 次请求、约 42 分钟。
+   - **时点口径（防前视）**：`acceptanceDateTime` 官方标 `Z` 但实际是**美东时间**，脚本按美东解析，再用 16:00 收盘规则算 `effective_date`（收盘后披露顺延下一交易日、周末顺延到周一），与 `llm_sentiment.align_to_trading_date` 完全同一口径。
+   - **规则分只给方向明确的硬事件**：破产/退市通知/财务重述/重大减值/网络安全事件给强负面并置 `severe_negative`（全量 1377 条），并购完成、重大协议偏正面；`2.02` 业绩、`8.01` 其他事件与全部 6-K 不含涨跌方向，规则分给 0（中性低置信度），要方向就配 `--fetch-text` 抓 EX-99 新闻稿正文再交给 qwen3.8。
+   - **限速与合规**：SEC 上限 10 请求/秒，默认 `--requests-per-second 5`；必须带可联系 `User-Agent`（读环境变量 `SEC_USER_AGENT`，默认值是带邮箱的占位串，**正式使用请改成自己的邮箱**）。
+   - **覆盖率审计**：每次运行写 `coverage_audit.csv`（每代码的 CIK / 条数 / 最后日期 / `ok|thin|no_filing` 标记），零记录或 <20 条的代码直接列出，便于人工核对映射后写进 `ticker_cik_override.csv`。
+   - **⚠️ 三个会「让数据量莫名其妙变小」的坑（都已修）**：
+     1. **成分股表是快照表**：`sp500_historical_constituents.csv` 只到 2026-04-17，拿它当窗口上界会把快照日之后所有申报判成「已出指数」而丢掉；更糟的是有的代码窗口极窄（BUD 只有 2004–2008，而它的 6-K 全在 2016 年后），**按在册区间过滤事件会把真事件筛光**。现在默认**不按在册窗口过滤**（要开用 `--membership-window`），股票池也改为「标普 500 历史 ∪ 面板」，窗口只用来做跨表对齐。
+     2. **官方映射会指向新设控股壳**：`company_tickers.json` 把 XOM 指到了 2026 年新设的 ExxonMobil Holdings Corp（仅 6 条 8-K），真正的 Exxon Mobil Corp 是 CIK 34088（328 条）。已写进 `ticker_cik_override.csv`，覆盖表优先级最高。
+     3. **探针运行会覆盖产物**：早期版本的 `--tickers AAPL` 冒烟测试把 `run_summary.json` 和 `ticker_cik_map.csv` 刷成了单只股票版本（看起来像"只抓到 59 条"）。现在映射表**只增不覆盖**、探针运行写 `run_summary_probe.json`，且能自动从 `edgar_8k_filings.csv` 回收映射缓存。
+   - **断点友好**：`ticker_cik_map.csv` 作为下次运行的缓存复用（兜底解析 258 个退市代码约 8 分钟，复用后秒过）；`refresh_raw_content` 保证重复运行只在拿到更长正文时覆盖，不会把已抓正文清空。
+
 ---
 
 ## 四、目录结构与安全机制说明
@@ -199,6 +294,8 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
 | `scripts/ib_auto_trader.py` | 全自动定期增量行情同步与买卖轮动守护进程 |
 | `scripts/run_top20_backtest_and_ib_paper.py` | 四大市场日线/小时线 10 年回测与手动调仓工具 |
 | `scripts/sync_to_server.sh` | 一键 rsync 同步本仓库到 `dmin@172.16.200.184:/home/dmin/gen-ego-world/ib/FinRL-Trading`（**远端是仓库根，不带 `/data`**；默认排除 `data/`、`.env`、日志、`._*` 碎片；`--only <路径>` 可只传指定项并保留相对路径） |
+| `scripts/download_futures_daily_20y.py` | 从 Yahoo 下载 33 个期货连续合约（`ES=F`、`CL=F`、`GC=F`…）日线，默认 2000-01-01 起，覆盖股票侧 2006-12 起点并多出约 6 年预热期；其中 24 个品种实测满 20 年 |
+| `data/futures_daily/` | 期货日线输出：`tickers/{SYMBOL}.csv`、`futures_daily_combined.csv`、`metadata_futures_daily.csv`（含 `full_20y`、`roll_adjusted=false` 标记） |
 | `data/top20_10y/` | 四大市场前 20 市值股票 10 年日线数据及元数据 `metadata_top20_summary.csv` |
 | `data/top20_1h/` | 四大市场前 20 市值股票 10 年 1 小时线数据 |
 | `data/backtest_ib_summary/` | 10 年回测绩效总表 `backtest_1d_1h_summary.csv` 与各市场净值曲线 |
@@ -287,6 +384,48 @@ Panel: D=... N=499 F=24 M=9 sentiment=dsa avg_elig=...
 - `F=20 M=6` 对应 `off`；`F=24 M=9` 对应 `dsa`；`F=25 M=6` 对应 `news`；`F=29 M=9` 对应 `all`。
 - **如果传了 `--sentiment dsa` 但日志仍显示 `F=20 M=6`**，说明情绪特征文件缺失，见下方第 4 小节。
 
+### 2.5 叠加 `ZhuLinsen/daily_stock_analysis` 多策略选股因子（`--with-dsa-screening`）
+
+本项目已将 [`ZhuLinsen/daily_stock_analysis`](https://github.com/ZhuLinsen/daily_stock_analysis) 仓库的**多策略选股打分引擎**（`src/services/screening/scorer.py` + `daily.py` + `us_momentum_quality` / `shrink_pullback` / `volume_breakout` 等策略）与**多因子量化分析引擎**（`src/quant_factors.py`）向量化封装为独立低耦合模块 `src/stock_former/dsa_screening_factors.py`，共 **18 个无未来函数（Lookahead-free）选股特征**：
+
+- **10 个多策略选股打分与形态特征**：`dsa_screen_signal_score`（综合趋势信号分）、`dsa_screen_momentum_score`（防追高动量分）、`dsa_screen_reversal_score`（可控回调反转分）、`dsa_screen_activity_score`（量能活跃度分）、`dsa_screen_stability_score`（低波浅回撤防守分）、`dsa_screen_breakout_20_gap`（20 期唐奇安高点突破幅度）、`dsa_screen_pullback_ma20_gap`（相对 20 期均线回踩距离）、`dsa_screen_us_momentum_quality`（美股动量质量复合选股分）、`dsa_screen_shrink_pullback`（缩量回踩策略匹配分）、`dsa_screen_volume_breakout`（放量突破策略匹配分）。
+- **8 个机构级量化因子**：`dsa_quant_bollinger_percent_b`（布林带 `%B` 位置）、`dsa_quant_bollinger_bandwidth`（布林带带宽压缩度）、`dsa_quant_vcp_contraction_ratio`（VCP 波动收缩比）、`dsa_quant_adx_signed_strength`（带多空方向的 Wilder ADX 趋势强度，兼顾做多与做空）、`dsa_quant_kdj_j_value`（KDJ 随机指标 J 值）、`dsa_quant_vwap_bias`（20 期成交量加权均价乖离率）、`dsa_quant_money_flow_index`（14 期资金流量指标 MFI）、`dsa_quant_composite_score`（多因子量化综合分）。
+
+开启开关 `--with-dsa-screening` 后会在内存中自动拼接这 18 个特征（首次使用会自动计算并缓存 `dsa_screening_features.npz` / `dsa_screening_features_1h.npz`，不破坏原基线面板），亦可与 `--sentiment` 和 3 成做空上限（`--short-ratio 0.30`）自由组合：
+
+```bash
+# 日线：DSA 情绪 + 18 个选股策略因子（F=42, M=9）+ 多空 70%/30% 滚动训练与回测
+$PY scripts/run_stockformer.py all --sentiment dsa --with-dsa-screening --short-ratio 0.30 --short-k 10 --compile --date-tag --out-dir src/strategies/output/stock_former_dsa_screen
+
+# 小时线（1h）：同样支持 --with-dsa-screening（单卡 5090 / PRO5000 / 4×H100 通用）
+$PY scripts/run_stockformer_1h.py all --hw auto --sentiment dsa --with-dsa-screening --short-ratio 0.30 --short-k 6 --date-tag --out-dir src/strategies/output/stock_former_1h_dsa_screen
+
+# 也可通过 .env 全局开启：SF_USE_DSA_SCREENING_FACTORS=true（命令行 --no-dsa-screening 可随时覆盖关闭）
+```
+
+### 2.6 叠加 SEC EDGAR 8-K/6-K 独立事件条件特征通道（`--with-sec-events`）
+
+为防止低频、高信噪比的美国证监会（SEC）重大事件公告被高频财经新闻水文稀释，本项目将 `source='sec_edgar_8k'`（266,642 条 2004–2026 全历史 8-K/6-K 公告）拆分为独立低耦合模块 `src/stock_former/sec_event_features.py`，输出 **8 条严格因果（无未来函数）的官方事件条件通道**：
+
+- `sec_event_sentiment_ema5`（SEC 公告 5 日置信度加权净情绪）与 `sec_event_sentiment_ema20`（20 日中期事件漂移）
+- `sec_severe_negative_decay5`（破产/退市/财务重述/重大减值等硬雷 5 日衰减冲击，兼顾做多排雷与 3 成做空催化）
+- `sec_earnings_window_decay5`（Item 2.02 业绩公告 5 日衰减窗口，捕捉盈余公告后漂移 PEAD）
+- `sec_positive_catalyst_decay10`（并购完成/重大协议/控制权变更等正面硬催化 10 日衰减）
+- `sec_negative_governance_decay10`（重大协议终止/高管变动/审计师变更/重组/股权稀释等治理风险 10 日衰减）
+- `sec_filing_intensity_20d`（近 20 日 SEC 公告密集度）与 `sec_days_since_filing_decay`（距最近一次公告的新鲜度指数衰减）
+
+首次开启 `--with-sec-events` 会自动生成并缓存 `data/stock_former/sec_event_features.npz`（小时线自动映射至当日 7 根 K 线，缓存 `sec_event_features_1h.npz`），支持与 `--sentiment dsa` 和 `--with-dsa-screening` 自由叠加（全叠加维度 `F=50, M=9`）：
+
+```bash
+# 日线全特征组合（20量价 + 4 DSA情绪 + 18 选股策略 + 8 SEC独立事件 = F=50, M=9）+ 30% 做空上限
+$PY scripts/run_stockformer.py all --sentiment dsa --with-dsa-screening --with-sec-events --short-ratio 0.30 --short-k 10 --compile --date-tag --out-dir src/strategies/output/stock_former_full_sec
+
+# 小时线（1h）同样支持 --with-sec-events
+$PY scripts/run_stockformer_1h.py all --hw auto --sentiment dsa --with-dsa-screening --with-sec-events --short-ratio 0.30 --short-k 6 --date-tag --out-dir src/strategies/output/stock_former_1h_full_sec
+
+# 也可通过 .env 全局开启：SF_USE_SEC_EVENT_FACTORS=true（命令行 --no-sec-events 可随时覆盖关闭）
+```
+
 ### 3. 做模型推理（`signal`，生成最新选股信号）
 
 推理同样支持 `--sentiment`，**但要求输入维度 ≥ 模型训练时的维度**。最稳妥的做法是**训练与推理完全一致**：
@@ -324,6 +463,13 @@ $PY scripts/build_news_sentiment_features.py --skip-fetch --skip-score
 ```
 
 **注意**：该文件缺失时程序**不会报错退出**，只会打印 `warning: ... news_features.npz not found ...` 并"只用已有通道"，此时 `dsa` 实际退化成 `20+6`、`all` 退化成 `20+6`，但日志里的 `sentiment=` 仍显示 `dsa`/`all`——**等于白做消融实验，务必用 `F`/`M` 数值核对**。
+
+**新闻覆盖范围有限（20 年面板里只有最近一段有值）**：新闻采集走免费 RSS（Yahoo / Google News / Reddit / MarketWatch），历史深度只有最近几十天到几个月，**无法回溯 20 年**。`merge_news_into_panel` 把新闻张量按日期对齐到 20 年面板时，没有新闻的日期（2007–2023 约 17 年）**全部填 0**。因此 `news` / `all` 档在 12 折长历史训练里，只有最后 2–3 年（有新闻覆盖）真正有信号，其余折的新闻因子是 0 占位，与 `off`/`dsa` 的对比**不是严格同口径**。
+
+**历史事件已可用 SEC EDGAR 8-K / 6-K 补齐（`scripts/fetch_edgar_8k.py`，见第三章第 7 条）**：8-K + 6-K 覆盖 **2004 年至今**，写入同一张 `articles` 表（`source='sec_edgar_8k'`），因此 `news` 档的**事件维度**已经能回溯 20 年，不再是最近 2–3 年才有值。实测把 26.7 万条公告灌进去后，面板里 `news_coverage20>0` 的股票日占比从接近 0 提升到 **每年 31%–38%（2007–2026 全区间）**，`news_vol_z`（新闻热度）与 `news_tail_neg5`（尾部负面冲击）两条通道在长历史折里首次有真实信号，面板 499 只股票 100% 有事件记录。**但要注意口径差异**：
+- 8-K 的 `sentiment_score` 来自 **item 规则**（破产/重述/减值等硬事件给强负面，`2.02` 业绩与 `8.01` 其他事件给 0），**不含涨跌方向**；真正带方向的个股情绪仍要靠 FNSPID（1999–2020-06）与 qwen3.8 打分的近端新闻。
+- 若要让 8-K 事件也带方向，用 `--fetch-text --no-rule-score` 抓 EX-99 新闻稿正文后交给 qwen3.8（建议只做近 2–3 年，全 20 年正文抓取需数小时）。
+- 灌完数据后要重算特征张量并合并进面板：`$PY scripts/build_news_sentiment_features.py --skip-fetch --skip-score --merge-panel`。
 
 ### 5. 其他等价写法与优先级
 

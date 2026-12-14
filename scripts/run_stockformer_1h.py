@@ -58,6 +58,8 @@ def build_1h_cfg(args) -> SFConfig:
     hw_sel = args.hw
     use_sent = False
     sent_mode = "dsa"
+    use_dsa_screening = False
+    use_sec_events = False
     try:
         from src.config.settings import get_config
 
@@ -67,12 +69,16 @@ def build_1h_cfg(args) -> SFConfig:
                 hw_sel = sf_env.hw_profile
             use_sent = bool(sf_env.use_sentiment_factors)
             sent_mode = str(sf_env.sentiment_mode)
+            use_dsa_screening = bool(getattr(sf_env, "use_dsa_screening_factors", False))
+            use_sec_events = bool(getattr(sf_env, "use_sec_event_factors", False))
     except Exception:  # noqa: BLE001
         pass
 
     cfg = SFConfig.from_hw(profile=hw_sel or "auto", timeframe="1h")
     cfg.use_sentiment_factors = use_sent
     cfg.sentiment_mode = sent_mode
+    cfg.use_dsa_screening_factors = use_dsa_screening
+    cfg.use_sec_event_factors = use_sec_events
 
     if args.raw_1h_dir:
         cfg.raw_1h_dir = args.raw_1h_dir
@@ -132,6 +138,14 @@ def build_1h_cfg(args) -> SFConfig:
     if args.sentiment is not None:
         cfg.sentiment_mode = args.sentiment
         cfg.use_sentiment_factors = args.sentiment != "off"
+    if args.with_dsa_screening:
+        cfg.use_dsa_screening_factors = True
+    if args.no_dsa_screening:
+        cfg.use_dsa_screening_factors = False
+    if args.with_sec_events:
+        cfg.use_sec_event_factors = True
+    if args.no_sec_events:
+        cfg.use_sec_event_factors = False
     if args.short_ratio is not None:
         cfg.short_ratio = min(max(0.0, args.short_ratio), 0.30)
     if args.short_k:
@@ -186,6 +200,26 @@ def main() -> None:
     ap.add_argument("--sentiment", choices=["off", "dsa"], help="1h sentiment ablation switch: off (20+8) | dsa (24+11)")
     ap.add_argument("--with-sentiment", action="store_true")
     ap.add_argument("--no-sentiment", action="store_true")
+    ap.add_argument(
+        "--with-dsa-screening",
+        action="store_true",
+        help="append 18 ZhuLinsen/daily_stock_analysis screening & quant strategy factors",
+    )
+    ap.add_argument(
+        "--no-dsa-screening",
+        action="store_true",
+        help="disable DSA screening strategy factors",
+    )
+    ap.add_argument(
+        "--with-sec-events",
+        action="store_true",
+        help="append 8 dedicated SEC EDGAR 8-K/6-K event-conditioning channels",
+    )
+    ap.add_argument(
+        "--no-sec-events",
+        action="store_true",
+        help="disable dedicated SEC EDGAR event channels",
+    )
 
     # Architecture & training overrides
     ap.add_argument("--batch-dates", type=int)
@@ -300,7 +334,8 @@ def main() -> None:
         print(
             f"Panel-1H: D={len(panel['dates'])} ({panel['dates'][0]} .. {panel['dates'][-1]}) "
             f"N={len(panel['tickers'])} F={panel['feats'].shape[2]} M={panel['market'].shape[1]} "
-            f"sentiment={cfg.effective_sentiment_mode()} | "
+            f"sentiment={cfg.effective_sentiment_mode()} dsa_screening={'on' if cfg.use_dsa_screening_factors else 'off'} "
+            f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} | "
             f"Model(d={cfg.d_model}, L={cfg.t_layers}+{cfg.x_layers}, H={cfg.heads}, "
             f"lb={cfg.lookback}/p={cfg.patch}, B={cfg.batch_dates}x{cfg.grad_accum})",
             flush=True,

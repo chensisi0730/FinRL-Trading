@@ -197,6 +197,35 @@ def build_panel(cfg: SFConfig) -> Path:
     )
     print(f"[panel] saved {path}  D={D - sl} N={N} F={len(FEATURES)}  "
           f"avg eligible/day={eligible[sl:].sum(1).mean():.0f}  ({time.time() - t0:.1f}s)")
+    # Build & cache the 18 DSA multi-strategy screening & quant factors alongside panel.npz
+    from .dsa_screening_factors import (
+        compute_dsa_screening_factor_dict,
+        normalize_dsa_screening_tensor,
+        save_dsa_screening_cache,
+    )
+    adjustment_ratio = (px / piv["close"].replace(0.0, np.nan)).fillna(1.0).clip(0.01, 100.0)
+    screening_raw_dict = compute_dsa_screening_factor_dict(
+        high_price_frame=piv["high"] * adjustment_ratio,
+        low_price_frame=piv["low"] * adjustment_ratio,
+        close_price_frame=px,
+        trading_volume_frame=piv["volume"],
+        bars_per_year=252,
+    )
+    screening_tensor = normalize_dsa_screening_tensor(screening_raw_dict)
+    save_dsa_screening_cache(
+        cache_path=out / "dsa_screening_features.npz",
+        feature_tensor=screening_tensor[sl:],
+        timestamps=[str(d.date()) for d in dates[sl:]],
+        tickers=tickers,
+    )
+    print(f"[panel] cached dsa_screening_features.npz ({screening_tensor.shape[2]} factors)")
+    from .sec_event_features import build_sec_event_cache_for_panel
+    build_sec_event_cache_for_panel(
+        panel_dates=[str(d.date()) for d in dates[sl:]],
+        panel_tickers=tickers,
+        cache_path=out / "sec_event_features.npz",
+        sqlite_path=out / "news_sentiment_cache.sqlite",
+    )
     mode = cfg.effective_sentiment_mode()
     if mode != "off":
         news_npz = out / "news_features.npz"
@@ -330,4 +359,32 @@ def load_panel(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]:
         build_panel(cfg)
     z = np.load(path, allow_pickle=False)
     panel = {k: z[k] for k in z.files}
-    return apply_sentiment_switch(panel, cfg)
+    panel = apply_sentiment_switch(panel, cfg)
+    from .dsa_screening_factors import attach_dsa_screening_features, build_daily_dsa_screening_cache
+
+    screening_cache_path = Path(cfg.data_dir) / "dsa_screening_features.npz"
+    panel = attach_dsa_screening_features(
+        panel=panel,
+        cache_path=screening_cache_path,
+        enabled=bool(getattr(cfg, "use_dsa_screening_factors", False)),
+        auto_build_fn=lambda: build_daily_dsa_screening_cache(
+            raw_csv_path=cfg.raw_csv,
+            start_date=cfg.start,
+            cache_path=screening_cache_path,
+        ),
+    )
+    from .sec_event_features import attach_sec_event_features, build_sec_event_cache_for_panel
+
+    sec_cache_path = Path(cfg.data_dir) / "sec_event_features.npz"
+    panel = attach_sec_event_features(
+        panel=panel,
+        cache_path=sec_cache_path,
+        enabled=bool(getattr(cfg, "use_sec_event_factors", False)),
+        auto_build_fn=lambda: build_sec_event_cache_for_panel(
+            panel_dates=panel["dates"],
+            panel_tickers=panel["tickers"],
+            cache_path=sec_cache_path,
+            sqlite_path=Path(cfg.data_dir) / "news_sentiment_cache.sqlite",
+        ),
+    )
+    return panel
