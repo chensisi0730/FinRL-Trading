@@ -90,18 +90,22 @@ $PY scripts/run_stockformer.py execute --dry-run --budget 100000 --ib-port 4002
 - **训练不可逐位复现**：bf16 + TF32 + Flash Attention 反向原子累加导致同一命令重跑年化波动约 ±1pp（2026-12 实测 20.49%/0.91 vs 21.46%/0.94）；严格复现加 `--deterministic --no-compile`，且务必用 `--out-dir .../runs/<日期>` 避免覆盖生产目录（`src/strategies/output/` 未被 git 跟踪，覆盖不可回滚）。
 - **文档按机器分开管理**：`readme_zh.md`（通用流程 / 复现性 / 术语）、`readme_zh copy5090.md`（RTX 5090 32G 单卡）、`readme_zh_pro5000.md`（RTX PRO 5000 72G 单卡，日线 5 种子集成）、`readme_zh_h100.md`（4×H100 80G，`DataParallel` / `FSDP`）。跑训练前先看对应机器那份，**不要混用 `PY` 解释器路径与 `--hw` 档位**。
 
-
-
-
 本地有IB帐号 . 没有Alpaca账户 .
 
-  API Provider:    OpenAI Compatible
-   Base URL (WAN):  https://cline.ssdsadasfdasf.xyz/v1
-   API Key:         sk-56fb1e6cb2b743248091517b76f1ffee
-   Model ID:        qwen3.8 
-   以上模型配置用来跑本地模型.
+本地大模型走 OpenAI 兼容协议（OpenAI Compatible），配置写在仓库根目录 `.env`（该文件已被 `.gitignore` 忽略，**不要提交、不要上传**）：
 
-本地有5090 32G , PRO5000 72G, 4卡H100 80G的三个电脑, 
-目前可以训练和微调的策略模型是StockFormer（本项目横截面选股变换器神经网络）,探索使用强化学习的模型来训练.每次回答后需要检查是否需要写入readme_zh.md , 
+```
+OPENAI_API_KEY=<在 .env 里填，禁止写进任何被 git 跟踪的文件>
+OPENAI_BASE_URL=https://cline.ssdsadasfdasf.xyz/v1
+OPENAI_MODEL=qwen3.8
+OPENAI_REQUEST_TIMEOUT=45
+```
+
+以上模型配置用来跑本地模型（新闻情绪打分、盘前新闻排雷）。
+
+变量命名要用全名，容易理解。
+
+本地有5090 32G , PRO5000 72G, 4卡H100 80G的三个电脑,
+目前可以训练和微调的策略模型是StockFormer（本项目横截面选股变换器神经网络）,探索使用强化学习的模型来训练.每次回答后需要检查是否需要写入readme_zh.md ,
 代码要规范,功能模块之间耦合要低,
 可以做多和做空,做空比例控制在3成, 回复要符合中国人的风俗习惯, 对英文的词汇需要备注中文释义, 最后回复"antigravity!!!"

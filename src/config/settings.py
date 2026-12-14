@@ -73,7 +73,7 @@ class FMPSettings(BaseSettings):
 
 class OpenAISettings(BaseSettings):
     """OpenAI-compatible LLM configuration settings (defaults to local qwen3.8)."""
-    api_key: Optional[SecretStr] = SecretStr("sk-56fb1e6cb2b743248091517b76f1ffee")
+    api_key: Optional[SecretStr] = None  # 由 .env 的 OPENAI_API_KEY 提供，禁止硬编码密钥
     base_url: str = "https://cline.ssdsadasfdasf.xyz/v1"
     model: str = "qwen3.8"
     request_timeout: int = 45

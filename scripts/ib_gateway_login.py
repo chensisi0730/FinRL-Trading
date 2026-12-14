@@ -15,12 +15,25 @@ def osa(script: str) -> str:
     return subprocess.run(["osascript", "-e", script], capture_output=True, text=True).stdout.strip()
 
 
+PROC_NAME = "JavaApplicationStub"
+
+
+def detect_proc_name():
+    """IBC 直接拉起的进程叫 java，通过 .app 打开的叫 JavaApplicationStub，自动识别。"""
+    global PROC_NAME
+    for name in ("JavaApplicationStub", "java"):
+        out = osa(f'tell application "System Events" to (name of processes) contains "{name}"')
+        if out == "true":
+            PROC_NAME = name
+            return
+
+
 def element_pos(desc: str, timeout: float = 90) -> tuple:
     """等待 Java 界面元素就绪后返回其屏幕坐标。"""
     script = (
-        'tell application "System Events" to tell process "JavaApplicationStub" to '
+        'tell application "System Events" to tell process "{proc}" to '
         f'get position of (first UI element of window 1 whose description is "{desc}")'
-    )
+    ).format(proc=PROC_NAME)
     deadline = time.time() + timeout
     while time.time() < deadline:
         out = osa(script)
@@ -84,8 +97,8 @@ def port_open(port: int = 4002) -> bool:
 def disclaimer_button() -> tuple:
     """返回免责声明弹窗“我理解并接受”按钮的中心坐标，没有弹窗返回 None。"""
     out = osa(
-        'tell application "System Events" to tell process "JavaApplicationStub"\n'
-        'repeat with j from 1 to (count of windows)\n'
+        'tell application "System Events" to tell process "{proc}"\n'.format(proc=PROC_NAME)
+        + 'repeat with j from 1 to (count of windows)\n'
         '  if (name of window j) is "警告" then\n'
         '    repeat with i from 1 to 40\n'
         '      try\n'
@@ -112,7 +125,8 @@ def main():
     cred_path = os.path.expanduser("~/ibgateway_login.json")
     with open(cred_path) as f:
         cred = json.load(f)
-    osa('tell application "System Events" to tell process "JavaApplicationStub" to set frontmost to true')
+    detect_proc_name()
+    osa('tell application "System Events" to tell process "{proc}" to set frontmost to true'.format(proc=PROC_NAME))
     time.sleep(0.8)
     fill("用户名", cred["username"])
     fill("密码", cred["password"])

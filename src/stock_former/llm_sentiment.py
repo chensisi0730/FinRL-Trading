@@ -35,12 +35,15 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import requests
+from dotenv import load_dotenv
+
+load_dotenv()  # 读取仓库根目录 .env，取得 OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL
 
 logger = logging.getLogger(__name__)
 
 NY_TZ = ZoneInfo("America/New_York")
 DEFAULT_BASE_URL = "https://cline.ssdsadasfdasf.xyz/v1"
-DEFAULT_API_KEY = "sk-56fb1e6cb2b743248091517b76f1ffee"
+DEFAULT_API_KEY = ""  # 由 .env 的 OPENAI_API_KEY 提供，禁止硬编码密钥
 DEFAULT_MODEL = "qwen3.8"
 
 

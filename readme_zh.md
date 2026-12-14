@@ -158,6 +158,30 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
    - **看门狗阈值**：`STALL_SECONDS=600`（10 分钟无产出即杀掉重启）；`START_GRACE=900` 让启动后前 15 分钟不判定，避免首只预热被误杀。产出计数同时认可“完成”与“未获取到更早数据”，防止连续失败被误判为卡死。
    - **单只时间预算**：`MAX_SECONDS_PER_TICKER=480`（8 分钟），跨交易所共享，超限即带已有数据落盘；配套 `REQ_TIMEOUT=30`、`REQ_ATTEMPTS=1`、`MAX_EMPTY_STREAK=2`，把单只最坏耗时从 21 分钟压到 8 分钟。
    - **IBC 无人值守登录**：Gateway 被杀后，原 `open -a` + osascript 在脱离终端的后台会话里拿不到 GUI 权限，会反复失败并卡等人手登录。已安装 IBC 3.24.2 到 `~/ibc`，复用 Gateway 自带 JRE（符号链接 `~/ibc/jre` 规避路径中的空格），登录配置在 `~/ibc/config.ini`（凭据读自 `~/ibgateway_login.json`，paper 模式，端口 4002，2FA 无限等待）。`scripts/ensure_ib_gateway.sh` 现优先调用 `~/ibc/gatewaystartmacos.sh`，失败才回退旧 GUI 方式。**登录成败以 API 真实连通（能连上并返回账户）为判据，而不是端口监听**——Gateway 卡在登录界面时 4002 照样监听，只等端口会误判为成功；杀网关必须按 4002 端口占用者定位 PID，`pgrep -f "IB Gateway 10.51.app"` 匹配不到实际的 java 进程，会导致旧进程一直占端口、IBC 报 `process is already running` 的死锁。实测杀掉 Gateway 后约 51 秒自动完成重启与登录。
+   - **GUI 回退填表的进程名坑**：IBC 直接拉起的 Gateway 进程名是 `java`（经 `.app` 打开才是 `JavaApplicationStub`），`scripts/ib_gateway_login.py` 原先写死后者在 IBC 场景下会找不到窗口、密码填不进去，卡在登录界面等人工。现已改为启动时自动识别两种进程名；且登录成败仍以 `ensure_ib_gateway.sh` 的「连通 + 真实返回历史数据」为准，登录界面卡住时看门狗只会一直打「等待 IB Gateway 登录」日志。
+5. **下载多品种期货分钟线（`scripts/download_futures_5m.py`，支持 1m / 5m / 15m）**
+   ```bash
+   # 5 分钟 × 2 年（RTH 常规时段 / ETH 全时段）
+   /Users/css/miniconda3/bin/python3 scripts/download_futures_5m.py --start 2024-12-01
+   /Users/css/miniconda3/bin/python3 scripts/download_futures_5m.py --start 2024-12-01 --eth --out-dir data/futures_5m_eth
+
+   # 15 分钟 × 20 年（单次请求上限 6 个月）
+   /Users/css/miniconda3/bin/python3 scripts/download_futures_5m.py --bar-size "15 mins" --chunk-duration "6 M" \
+       --start 2006-12-01 --eth --out-dir data/futures_15m_eth
+
+   # 1 分钟 × 半年（单次请求上限 1 天）
+   /Users/css/miniconda3/bin/python3 scripts/download_futures_5m.py --bar-size "1 min" --chunk-duration "1 D" \
+       --start 2026-06-01 --eth --out-dir data/futures_1m_eth
+   ```
+   - **品种覆盖（36 个）**：股指（ES/NQ/YM/RTY）、能源（CL/NG/RB/HO/BZ）、金属（GC/SI/HG）、国债（ZB/ZN/ZF/ZT/UB/TN）、农产品（ZC/ZS/ZW/ZM/ZO/KE/DA）、牲畜（LE/HE）、微型合约（MES/MNQ/MYM/M2K/MGC/MHG/MBT/MET）、木材（LBR）。模拟账户实测 34 个可下，仅外汇期货（6E/6B）、VX、FC/ALI/SIL、SR3/SR1（SOFR）无合约定义，探测阶段自动跳过。
+   - **粒度与回溯上限**：IB 的「单次请求时长上限」随粒度变细而缩短——5 分钟约 1 个月、15 分钟约 6 个月、1 分钟仅 1 天。脚本用 `--bar-size` + `--chunk-duration` 两个参数配合翻页，空页回退步长自动等于单次请求时长（按天翻页时空页容忍 3 次，以跳过周末与节假日）；每合约最大翻页数按窗口长度动态计算。
+   - **硬限制：回溯深度受合约链约束**。IB 只保留约 2 年的历史合约定义，所以「15 分钟 × 20 年」实际拿不到 20 年：主力品种（NG/GC/CL/ZC）能到 2019~2020，多数 2022~2024，指数类（ES/NQ/YM/RTY）仅 2023 年起。这不是粒度问题，换更细的粒度不会更早。
+   - **输出**：`data/futures_{5m,5m_eth,15m,15m_eth,1m,1m_eth}/tickers/{SYM}_{label}.csv` + 合并总表 `futures_combined_{label}.csv` + 元数据 `metadata_futures_{label}.csv`，列结构含 `contract_month` 合约段标记，时间轴 UTC 无时区，支持断点续传（窗口交易日覆盖率 ≥75% 判定已覆盖）。
+   - **架构**：与 `download_index_futures_1h.py` 同套「逐月合约拼接」。**远月合约在非主力窗口没有分钟数据**（返回空属正常），必须取各合约临近到期的窗口拼接，不支持对连续合约指定终点回溯（错误 10339）。
+   - **并行禁忌**：同一时刻只能有一个进程请求期货历史数据，否则后来者全被拒为 Error 200 `No security definition`（连主进程刚成功过的合约也一样）。多轮次下载必须用 `pgrep -f download_futures_5m` 串行排队，不要并发。
+   - **会话冲突（Error 162）**：IB 只允许一个「交易类」会话，手机 App 或另一台电脑登录后，本地网关的历史行情会被全局封禁——表现为请求 90~180 秒无响应、返回 0 根，`reqContractDetails`（不依赖数据场）却正常。此时本地重登无效，必须让外部设备登出。
+   - **⚠️ 数据场断裂（最常见，先查这个）**：若日志出现 `2103 Market data farm connection is broken:usfarm`、`2105 HMDS data farm connection is broken:ushmds`，说明网关连不上美国行情服务器，股票历史数据全超时、期货历史数据报 `Error 200 No security definition`（`reqContractDetails` 仍正常）。**根因通常是 Clash / Surge 等代理的 TUN 虚拟网卡劫持**——它把网关到 IB 美国数据场（4001 端口）的连接转给只支持 443 的代理节点，于是 `api.ibkr.com:443` 通、数据场全断。**处置：退出代理软件**（Clash 菜单 → 退出），重启网关后 `2106 HMDS data farm connection is OK:ushmds` 即恢复。同时网关不应配代理（`~/Jts/jts.ini` 的 `[Communication]` 段删掉 `HttpProxyHost`/`HttpProxyPort`，China 区直连 `mcgw1.ibllc.com.cn:4001` 即可）。判据口诀：`apachmds` OK 但 `ushmds` broken ⇒ 美国通道被劫持，不是账号问题。
+   - **`ensure_ib_gateway.sh` 误杀坑**：其 `api_ok` 探活只给 40 秒，Gateway 冷启动到数据场就绪常需 1~3 分钟，会把刚登录成功的健康网关 SIGTERM 掉（IBC 日志会留下 `Login has completed` 紧接 `exit status 143` 的证据）。冷启动场景请直接调 `~/ibc/gatewaystartmacos.sh -inline` 并给足预热时间，别用该脚本判活。
 
 ---
 
@@ -176,6 +200,19 @@ launchctl unload ~/Library/LaunchAgents/com.finrl.ib_auto_trader.plist
 | `data/ib_auto_trader_state.json` | 自动交易器持久化账本（托管股票池、上次调仓周期与历史记录） |
 | `logs/ib_auto_trader.log` | 自动交易守护进程运行日志 |
 | `logs/orders/` | 每次调仓下单的详细 JSON 审计日志 |
+
+### 密钥与凭据管理（避免误传 GitHub）
+
+- **密钥只放 `.env`**：仓库根目录 `.env` 已被 `.gitignore` 第 105 行忽略，永远不进版本库。本地大模型（qwen3.8）的接入参数统一写在这里：
+  ```
+  OPENAI_API_KEY=sk-xxxx
+  OPENAI_BASE_URL=https://cline.ssdsadasfdasf.xyz/v1
+  OPENAI_MODEL=qwen3.8
+  OPENAI_REQUEST_TIMEOUT=45
+  ```
+- **代码不再硬编码密钥**：`src/config/settings.py` 的 `OpenAISettings.api_key` 默认为 `None`，`src/stock_former/llm_sentiment.py` 的 `DEFAULT_API_KEY` 为空字符串，两者都靠 `load_dotenv()` 从 `.env` 读取；缺 `.env` 则新闻情绪打分、盘前新闻排雷（`--pretrade-veto`）直接不可用，但不会报错中断主流程。
+- **历史提交仍需清理**：密钥一旦被 commit 过，改文件并不能从 git 历史里抹掉（`git log -S"<密钥>"` 仍能查到你曾提交过）。**最稳妥的做法是去服务商后台吊销旧 Key、换发新 Key**，再更新本地 `.env`；只靠 `git rm` 或改动源码都无法补救。
+- **不要提交 `.env`**：`git status` 里出现 `.env` 说明 `.gitignore` 被改坏了，务必先撤回再提交。
 
 ### 自动化交易安全保护机制
 1. **原有独立持仓隔离**：自动交易器通过 `data/ib_auto_trader_state.json` 严格记录由本策略建仓托管的股票集合（`managed_symbols`）。账户中原有的非本策略持仓会被标记为 `[原有独立持仓]`，轮动调仓时**绝不会被误卖**。
