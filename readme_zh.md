@@ -267,7 +267,15 @@ $PY scripts/ib_futures_trade.py close --symbol MES --execute
    # 抓 EX-99 新闻稿正文，并留空分数交给 qwen3.8 打分（只建议近 2–3 年，正文抓取请求量大）
    /home/css/miniconda3/bin/python3 scripts/fetch_edgar_8k.py --start 2024-01-01 --fetch-text --text-items 2.02,8.01 --no-rule-score
    /home/css/miniconda3/bin/python3 scripts/build_news_sentiment_features.py --skip-fetch
+
+   # 只补正文（不重新遍历申报索引，可断点续跑、按时间段分批；已入库记录一次只抓正文）
+   # --mark-unscored：把规则分为 0 的中性记录清空分数（交给 qwen3.8 按正文打分，硬事件规则分保留）
+   /home/css/miniconda3/bin/python3 scripts/fetch_edgar_8k.py --text-only \
+       --text-start 2024-01-01 --text-end 2026-12-14 --text-workers 4 --requests-per-second 8 --mark-unscored
+   /home/css/miniconda3/bin/python3 scripts/build_news_sentiment_features.py --skip-fetch
    ```
+
+   - **默认只落元数据，不落正文**：`articles` 表里 `title/summary` 是「item 编号 + 中文释义 + accession」，`url` 指向 SEC 上的申报首页（`primaryDocument`），`sentiment_score` 是 item 规则分——**公告正文默认不下载**（266642 条里 0 条含正文）。要正文需显式加 `--fetch-text` 或 `--text-only`；一条 8-K 需要 2 次请求（`index.json` 找 EX-99 附件 + 取附件正文），6-K 直接取 `primaryDocument` 只需 1 次。全量补 2004–2026 约 24 小时，近 3 年（2024–2026，约 3.4 万条）约 2–4 小时，建议分批（`--text-start/--text-end/--text-max`）。
 
    - **为什么选 8-K**：8-K（Current Report，重大事件即时报告）是美股**唯一强制、结构化、免费**的事件披露渠道，事件发生后 4 个交易日内必须申报，且申报头部自带 **item 编号**（`2.02` 经营业绩、`2.01` 并购完成、`5.02` 高管变动、`1.03` 破产、`4.02` 财务重述、`3.01` 退市通知……）。**item 编号本身就是事件标签**，所以规则打分不需要大模型、零 token 成本，也没有版权问题。
    - **为什么还要 6-K**：6-K（Report of Foreign Private Issuer，外国私人发行人报告）是 ASML / AZN / BP / BTI / BUD / CCEP 这类 ADR 的披露表单，它们**只报 6-K 不报 8-K**；不开 `--include-6k` 这些公司 20 年里一条事件都没有。6-K 没有 item 编号，统一按中性事件 `foreign_6k` 入档（有 6.6 万条）。
@@ -424,6 +432,76 @@ $PY scripts/run_stockformer.py all --sentiment dsa --with-dsa-screening --with-s
 $PY scripts/run_stockformer_1h.py all --hw auto --sentiment dsa --with-dsa-screening --with-sec-events --short-ratio 0.30 --short-k 6 --date-tag --out-dir src/strategies/output/stock_former_1h_full_sec
 
 # 也可通过 .env 全局开启：SF_USE_SEC_EVENT_FACTORS=true（命令行 --no-sec-events 可随时覆盖关闭）
+```
+
+### 2.7 损失函数事件加权（`--event-weighted-loss`，Event-Weighted Loss）
+
+除将 SEC 事件作为输入特征外，还可在训练期开启**损失函数事件加权**（独立低耦合模块 `src/stock_former/event_weighted_loss.py`，单卡、`DataParallel` 与 4×H100 `FSDP` 均原生支持）：
+
+- **原理**：仅使用截止当前交易日 `t` 已公开的因果 SEC 事件衰减通道（零未来函数），为每只股票构造样本权重 `W[t, i] ∈ [1.0, max_weight]`：
+  - 重大硬雷（`sec_severe_negative_decay5`，破产/退市/财务重述/重大减值）增益最大（`+2.0`），其次为财报窗口（`+0.8`）、正面硬催化（`+0.6`）与治理风险（`+0.5`）。
+  - 同时作用于**加权横截面信息系数（Weighted IC）**与**双向列表排序损失（Bidirectional ListNet，默认 70% 顶部多头 + 30% 底部排雷/做空尾部）**，强迫模型既抓准财报/并购催化，又将爆雷股精准压向排序底部（服务多头排雷与 3 成做空篮子）。
+- **完全解耦**：即使不开启 `--with-sec-events`（保持原输入维度 `F=20` 不变），也可单独开启 `--event-weighted-loss` 用 SEC 事件指导梯度训练；未开启时逐位退化回原始损失，零破坏原有基线。
+
+```bash
+# 推荐组合：DSA 情绪 + 18 选股策略 + 8 SEC 独立事件 + 事件加权损失 + 30% 做空上限
+$PY scripts/run_stockformer.py all --sentiment dsa --with-dsa-screening --with-sec-events --event-weighted-loss --short-ratio 0.30 --short-k 10 --compile --date-tag --out-dir src/strategies/output/stock_former_event_loss
+
+# 可微调超参：事件权重倍率（默认 1.0）、单股权重上限（默认 4.0）、底部空头尾部占比（默认 0.30）
+$PY scripts/run_stockformer.py all --sentiment dsa --with-dsa-screening --with-sec-events --event-weighted-loss --event-loss-strength 1.0 --event-loss-max-weight 4.0 --event-loss-bottom-ratio 0.30 --short-ratio 0.30 --short-k 10 --compile --date-tag --out-dir src/strategies/output/stock_former_event_loss
+
+# 小时线（1h）与 4×H100 FSDP 同样原生支持 --event-weighted-loss
+$PY scripts/run_stockformer_1h.py all --hw auto --sentiment dsa --with-dsa-screening --with-sec-events --event-weighted-loss --short-ratio 0.30 --short-k 6 --date-tag --out-dir src/strategies/output/stock_former_1h_event_loss
+```
+
+### 2.8 多空门控条件（`--long-short-gate`，Eligibility Gate & Short Boost）
+
+将 SEC 官方硬事件风控直接前移至组合构建层（独立低耦合模块 `src/stock_former/long_short_gate.py`，统一覆盖滚动样本外回测 `walkforward`、复用分数重回测 `rebacktest` 以及实盘最新信号 `signal`）：
+
+- **做多硬排雷门控（Long Eligibility Veto）**：当股票近期突发 SEC 重大利空（破产 `1.03`、退市 `3.01`、财务重述 `4.02`、重大资产减值 `2.06` 等，`sec_severe_negative_decay5 >= 0.55`）时，强制排除出多头候选池；若已在多头持仓中则**无视持仓排名缓冲（`hold_buffer`）立即止损清仓**（默认不对正常高管变动施加多头扣分，避免误伤牛股）。
+- **3 成空头共振催化（Short Resonance Boost）**：严格遵守做空敞口 `<= 30%` 红线；仅对**模型本身排在后 50% 的弱势股**（`z <= 0.0`）叠加 SEC 重大利空（默认 `+1.00` 倍标准差）或治理风险（默认 `+0.50`）空头优先级催化，避免盲空强势股。
+- **防逼空门控（Anti-Squeeze Guard）**：禁止做空近期触发强正面催化（并购完成 `2.01`、控制权变更 `5.01`、叠加重大协议 `1.01`，`sec_positive_catalyst_decay10 >= 1.50`）的标的，防止空头撞上并购溢价暴涨。
+- **实盘审计输出**：运行 `signal` 生成 `weights_latest.json` 时，会自动记录 `long_vetoed_tickers`（多头排雷拦截名单）与 `short_resonance_tickers`（空头共振催化入选名单）。
+
+```bash
+# 1. 秒级 A/B 对照：复用已保存的样本外得分 oos_scores.npy 对比开关多空门控（无需重训）
+$PY scripts/run_stockformer.py rebacktest --short-ratio 0.30 --short-k 10 --out-dir src/strategies/output/stock_former
+$PY scripts/run_stockformer.py rebacktest --short-ratio 0.30 --short-k 10 --long-short-gate --out-dir src/strategies/output/stock_former
+
+# 2. 全功能顶配组合（DSA情绪 + 18选股因子 + 8 SEC事件 + 事件加权损失 + 多空门控 + 30% 做空上限）
+$PY scripts/run_stockformer.py all --sentiment dsa --with-dsa-screening --with-sec-events --event-weighted-loss --long-short-gate --short-ratio 0.30 --short-k 10 --compile --date-tag --out-dir src/strategies/output/stock_former_full_gate
+
+# 3. 也可通过 .env 全局开启：SF_USE_LONG_SHORT_GATE=true（命令行 --no-long-short-gate 可随时覆盖关闭）
+```
+
+### 2.9 架构条件调制（`--conditioning film|cross_attn|hybrid`，FiLM / 交叉注意力条件调制）
+
+为让 `StockFormer` 在“市场牛熊切换”以及“个股平静期 vs 财报/并购/爆雷事件期”之间自动动态切换特征权重（而不仅靠原始单一加法偏置 `h + mkt`），本项目新增独立低耦合条件调制模块 `src/stock_former/conditioning.py`，支持四档模式（默认 `none` 严格兼容旧模型权重）：
+
+| 模式 | 机制说明 | 适用场景 |
+| :--- | :--- | :--- |
+| `none`（默认） | 关闭条件调制，与原版 `StockFormer` 架构与权重完全一致 | 基准对照 / 加载历史旧权重 |
+| `film` | **AdaLN-Zero 风格特征级线性调制（FiLM）**：由宏观市场状态 `mkt` + 个股 SEC/新闻事件 `cond` 动态生成通道缩放 $\gamma$、偏移 $\beta$ 与零初始化门控 $\alpha$ | 轻量高效，参数开销极低，适合快速切换量价/事件权重 |
+| `cross_attn` | **多头条件交叉注意力（Cross-Attention）**：每只股票表征作为 Query，对「1 个市场机制槽 + `K` 个多视角事件记忆槽（默认 `K=4`）」执行 SDPA 交叉注意力检索 | 适合细粒度多事件语义交互 |
+| `hybrid`（推荐） | **混合调制**：在每层横截面注意力之前，先经 `Cross-Attention` 检索事件记忆槽，再经 `FiLM` 做通道级动态重加权 | 全功能顶配组合，单卡 / `DataParallel` / 4×H100 `FSDP` 均原生支持 |
+
+- **零初始化恒等映射（Zero-Init Identity）**：所有调制层的残差门控初始化为 0，训练第 0 步严格等价于原基线网络，不破坏原有学习率与收敛稳定性；
+- **推理自动补齐**：使用 `signal` 加载启用了条件调制的 `final_model.pt` 时，会自动从检查点恢复 `conditioning_mode` 与 `cond` 事件上下文，无需手工核对维度。
+
+```bash
+# 全功能终极顶配（DSA情绪 + 18选股因子 + 8 SEC事件 + 事件加权损失 + 多空门控 + Hybrid 条件调制 + 30% 做空上限）
+$PY scripts/run_stockformer.py all \
+    --sentiment dsa --with-dsa-screening --with-sec-events \
+    --event-weighted-loss --long-short-gate --conditioning hybrid \
+    --short-ratio 0.30 --short-k 10 --compile --date-tag \
+    --out-dir src/strategies/output/stock_former_hybrid
+
+# 小时线（1h）与 4×H100 FSDP 同样支持 --conditioning film / cross_attn / hybrid
+$PY scripts/run_stockformer_1h.py all --hw auto \
+    --sentiment dsa --with-dsa-screening --with-sec-events \
+    --event-weighted-loss --long-short-gate --conditioning hybrid \
+    --short-ratio 0.30 --short-k 6 --date-tag \
+    --out-dir src/strategies/output/stock_former_1h_hybrid
 ```
 
 ### 3. 做模型推理（`signal`，生成最新选股信号）

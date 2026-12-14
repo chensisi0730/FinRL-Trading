@@ -409,4 +409,19 @@ def load_panel(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]:
         )
         if event_weights is not None:
             panel["event_loss_weights"] = event_weights
+    if str(getattr(cfg, "conditioning_mode", "none")).strip().lower() != "none":
+        from .conditioning import build_condition_context_tensor
+
+        cond_tensor, cond_names = build_condition_context_tensor(
+            panel=panel,
+            sec_cache_path=sec_cache_path,
+            auto_build_sec_fn=lambda: build_sec_event_cache_for_panel(
+                panel_dates=panel["dates"],
+                panel_tickers=panel["tickers"],
+                cache_path=sec_cache_path,
+                sqlite_path=Path(cfg.data_dir) / "news_sentiment_cache.sqlite",
+            ),
+        )
+        panel["cond"] = cond_tensor
+        panel["cond_names"] = np.asarray(cond_names)
     return panel

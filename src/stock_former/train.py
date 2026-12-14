@@ -223,7 +223,8 @@ class GPUPanel:
 
     def __init__(self, panel: Dict[str, np.ndarray], device: torch.device):
         self.device = device
-        self.feats = torch.from_numpy(panel["feats"]).to(device=device, dtype=torch.bfloat16)
+        feat_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        self.feats = torch.from_numpy(panel["feats"]).to(device=device, dtype=feat_dtype)
         self.market = torch.from_numpy(panel["market"]).to(device)
         self.y = torch.from_numpy(np.nan_to_num(panel["y_main"], nan=0.0)).to(device)
         self.y_aux = torch.from_numpy(np.nan_to_num(panel["y_aux"], nan=0.0)).to(device)
@@ -236,8 +237,15 @@ class GPUPanel:
             if raw_event_weights is not None
             else None
         )
+        raw_cond = panel.get("cond")
+        self.cond: Optional[torch.Tensor] = (
+            torch.from_numpy(raw_cond).to(device=device, dtype=feat_dtype)
+            if (raw_cond is not None and raw_cond.ndim == 3 and raw_cond.shape[2] > 0)
+            else None
+        )
         self.D, self.N, self.F = self.feats.shape
         self.M = self.market.shape[1]
+        self.C = int(self.cond.shape[2]) if self.cond is not None else 0
 
     def window(self, t: torch.Tensor, L: int) -> torch.Tensor:
         idx = t[:, None] - (L - 1) + torch.arange(L, device=self.device)[None, :]
@@ -249,6 +257,9 @@ def _build_model(cfg: SFConfig, gp: GPUPanel) -> StockFormer:
         gp.F, gp.M, cfg.lookback, cfg.patch, cfg.d_model, cfg.t_layers,
         cfg.x_layers, cfg.heads, cfg.dropout,
         activation_checkpointing=bool(getattr(cfg, "activation_checkpointing", False)),
+        conditioning_mode=str(getattr(cfg, "conditioning_mode", "none")),
+        n_condition=gp.C,
+        condition_tokens=int(getattr(cfg, "condition_tokens", 4)),
     ).to(gp.device)
 
 
@@ -271,9 +282,10 @@ def predict(models: List[StockFormer], gp: GPUPanel, idx: np.ndarray, cfg: SFCon
         x = gp.window(t, cfg.lookback)
         m = gp.elig[t]
         mk = gp.market[t]
+        cd = gp.cond[t] if gp.cond is not None else None
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gp.device.type == "cuda"):
             for mdl in models:
-                s, _ = mdl(x, m, mk)
+                s, _ = mdl(x, m, mk, cd) if cd is not None else mdl(x, m, mk)
                 s = s.float().masked_fill(~m, float("nan"))
                 mu = torch.nanmean(s, dim=1, keepdim=True)
                 sd = torch.sqrt(torch.nanmean((s - mu) ** 2, dim=1, keepdim=True)) + 1e-6
@@ -341,8 +353,9 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
                 keep = elig & (torch.rand(elig.shape, device=gp.device) > cfg.stock_dropout)
                 m_y = keep & gp.has_y[t]
                 m_a = keep & gp.has_y_aux[t]
+                cd = gp.cond[t] if gp.cond is not None else None
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=gp.device.type == "cuda"):
-                    s, a = fwd(x, keep, gp.market[t])
+                    s, a = fwd(x, keep, gp.market[t], cd) if cd is not None else fwd(x, keep, gp.market[t])
                 y, ya = gp.y[t], gp.y_aux[t]
                 batch_event_weights = (
                     gp.event_weights[t]
@@ -689,7 +702,8 @@ def train_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> List[StockFormer
     archive_existing(out, ("final_model.pt",))
     out.mkdir(parents=True, exist_ok=True)
     torch.save({"state_dicts": [m.state_dict() for m in models], "config": cfg.__dict__,
-                "n_features": gp.F, "n_market": gp.M}, out / "final_model.pt")
+                "n_features": gp.F, "n_market": gp.M, "n_condition": gp.C,
+                "conditioning_mode": str(getattr(cfg, "conditioning_mode", "none"))}, out / "final_model.pt")
     print(f"Saved ensemble ({len(models)}) -> {out / 'final_model.pt'}")
     write_run_manifest(out, cfg, panel, "train_final",
                        metrics={"ensemble": int(len(models)), "train_bars": int(len(train)),
@@ -700,10 +714,16 @@ def train_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> List[StockFormer
 def load_final(cfg: SFConfig, device: torch.device) -> List[StockFormer]:
     st = torch.load(Path(cfg.out_dir) / "final_model.pt", map_location="cpu", weights_only=False)
     c = st["config"]
+    cond_mode = str(st.get("conditioning_mode", c.get("conditioning_mode", "none")))
+    n_cond = int(st.get("n_condition", 0))
+    cond_tokens = int(c.get("condition_tokens", 4))
     models = []
     for sd in st["state_dicts"]:
-        m = StockFormer(st["n_features"], st["n_market"], c["lookback"], c["patch"], c["d_model"],
-                        c["t_layers"], c["x_layers"], c["heads"], c["dropout"])
+        m = StockFormer(
+            st["n_features"], st["n_market"], c["lookback"], c["patch"], c["d_model"],
+            c["t_layers"], c["x_layers"], c["heads"], c["dropout"],
+            conditioning_mode=cond_mode, n_condition=n_cond, condition_tokens=cond_tokens,
+        )
         m.load_state_dict(sd)
         models.append(m.to(device))
     return models
@@ -711,6 +731,32 @@ def load_final(cfg: SFConfig, device: torch.device) -> List[StockFormer]:
 
 def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[StockFormer]) -> Dict:
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
+    # Auto-attach condition tensor if loaded checkpoint uses FiLM/Cross-Attention conditioning
+    if models and getattr(models[0], "conditioning_mode", "none") != "none" and getattr(models[0], "n_condition", 0) > 0:
+        if "cond" not in panel or panel["cond"].shape[2] == 0:
+            from .conditioning import build_condition_context_tensor
+            from .sec_event_features import build_sec_event_cache_for_panel
+
+            is_hourly = str(getattr(cfg, "timeframe", "1d")).lower() == "1h"
+            cache_name = "sec_event_features_1h.npz" if is_hourly else "sec_event_features.npz"
+            sec_cache_path = Path(cfg.data_dir) / cache_name
+            sqlite_path = (
+                Path("data/stock_former/news_sentiment_cache.sqlite")
+                if is_hourly
+                else Path(cfg.data_dir) / "news_sentiment_cache.sqlite"
+            )
+            cond_tensor, cond_names = build_condition_context_tensor(
+                panel=panel,
+                sec_cache_path=sec_cache_path,
+                auto_build_sec_fn=lambda: build_sec_event_cache_for_panel(
+                    panel_dates=panel["dates"],
+                    panel_tickers=panel["tickers"],
+                    cache_path=sec_cache_path,
+                    sqlite_path=sqlite_path,
+                ),
+            )
+            panel["cond"] = cond_tensor
+            panel["cond_names"] = np.asarray(cond_names)
     gp = GPUPanel(panel, device)
     tickers = [str(t) for t in panel["tickers"]]
     t = gp.D - 1
@@ -759,6 +805,8 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
            "use_sec_event_factors": bool(getattr(cfg, "use_sec_event_factors", False)),
            "use_event_weighted_loss": bool(getattr(cfg, "use_event_weighted_loss", False)),
            "use_long_short_gate": bool(getattr(cfg, "use_long_short_gate", False)),
+           "conditioning_mode": str(getattr(models[0], "conditioning_mode", getattr(cfg, "conditioning_mode", "none"))) if models else str(getattr(cfg, "conditioning_mode", "none")),
+           "n_condition": int(gp.C),
            "long_vetoed_tickers": long_vetoed_tickers,
            "short_resonance_tickers": short_resonance_tickers,
            "n_features": int(panel["feats"].shape[2]), "n_market": int(panel["market"].shape[1]),

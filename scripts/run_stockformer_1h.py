@@ -63,6 +63,7 @@ def build_1h_cfg(args) -> SFConfig:
     use_event_loss = False
     event_loss_strength = 1.0
     use_ls_gate = False
+    cond_mode = "none"
     try:
         from src.config.settings import get_config
 
@@ -77,6 +78,7 @@ def build_1h_cfg(args) -> SFConfig:
             use_event_loss = bool(getattr(sf_env, "use_event_weighted_loss", False))
             event_loss_strength = float(getattr(sf_env, "event_loss_strength", 1.0))
             use_ls_gate = bool(getattr(sf_env, "use_long_short_gate", False))
+            cond_mode = str(getattr(sf_env, "conditioning_mode", "none"))
     except Exception:  # noqa: BLE001
         pass
 
@@ -88,6 +90,7 @@ def build_1h_cfg(args) -> SFConfig:
     cfg.use_event_weighted_loss = use_event_loss
     cfg.event_loss_strength = event_loss_strength
     cfg.use_long_short_gate = use_ls_gate
+    cfg.conditioning_mode = cond_mode
 
     if args.raw_1h_dir:
         cfg.raw_1h_dir = args.raw_1h_dir
@@ -115,6 +118,10 @@ def build_1h_cfg(args) -> SFConfig:
         cfg.x_layers = args.x_layers
     if args.heads:
         cfg.heads = args.heads
+    if args.conditioning is not None:
+        cfg.conditioning_mode = str(args.conditioning)
+    if args.condition_tokens is not None:
+        cfg.condition_tokens = max(1, int(args.condition_tokens))
     if args.lookback:
         cfg.lookback = args.lookback
     if args.patch:
@@ -289,6 +296,12 @@ def main() -> None:
     ap.add_argument("--t-layers", type=int)
     ap.add_argument("--x-layers", type=int)
     ap.add_argument("--heads", type=int)
+    ap.add_argument(
+        "--conditioning",
+        choices=["none", "film", "cross_attn", "hybrid"],
+        help="architectural conditioning mode: none | film | cross_attn | hybrid",
+    )
+    ap.add_argument("--condition-tokens", type=int)
     ap.add_argument("--lookback", type=int)
     ap.add_argument("--patch", type=int)
     ap.add_argument("--horizon", type=int, help="main target forward 1h bars (default 35 = 5 trading days)")
@@ -406,7 +419,8 @@ def main() -> None:
             f"sentiment={cfg.effective_sentiment_mode()} dsa_screening={'on' if cfg.use_dsa_screening_factors else 'off'} "
             f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} "
             f"event_loss={'on(x' + str(cfg.event_loss_strength) + ')' if cfg.use_event_weighted_loss else 'off'} "
-            f"ls_gate={'on' if cfg.use_long_short_gate else 'off'} | "
+            f"ls_gate={'on' if cfg.use_long_short_gate else 'off'} "
+            f"cond={cfg.conditioning_mode}(C={panel['cond'].shape[2] if 'cond' in panel else 0}) | "
             f"Model(d={cfg.d_model}, L={cfg.t_layers}+{cfg.x_layers}, H={cfg.heads}, "
             f"lb={cfg.lookback}/p={cfg.patch}, B={cfg.batch_dates}x{cfg.grad_accum})",
             flush=True,

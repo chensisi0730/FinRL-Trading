@@ -33,6 +33,7 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 
+from .conditioning import ArchitecturalConditioner
 from .config import SFConfig
 from .event_weighted_loss import compute_stockformer_training_loss
 from .model import Block, StockFormer
@@ -98,7 +99,8 @@ def _fsdp_val_ic(fsdp_model: FSDP, gp, val_idx: np.ndarray, cfg: SFConfig, world
         x = gp.window(t, cfg.lookback)
         m = gp.elig[t]
         mk = gp.market[t]
-        s, _ = fsdp_model(x, m, mk)
+        cd = gp.cond[t] if gp.cond is not None else None
+        s, _ = fsdp_model(x, m, mk, cd) if cd is not None else fsdp_model(x, m, mk)
         s_np = s.float().cpu().numpy()
         y_np = gp.y[t].float().cpu().numpy()
         m_np = gp.has_y[t].cpu().numpy() & np.isfinite(s_np)
@@ -145,6 +147,9 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
         cfg.heads,
         cfg.dropout,
         activation_checkpointing=cfg.activation_checkpointing,
+        conditioning_mode=str(getattr(cfg, "conditioning_mode", "none")),
+        n_condition=gp.C,
+        condition_tokens=int(getattr(cfg, "condition_tokens", 4)),
     )
     n_params = sum(p.numel() for p in base_model.parameters())
 
@@ -181,7 +186,10 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
             flush=True,
         )
 
-    wrap_policy = functools.partial(transformer_auto_wrap_policy, transformer_layer_cls={Block})
+    wrap_policy = functools.partial(
+        transformer_auto_wrap_policy,
+        transformer_layer_cls={Block, ArchitecturalConditioner},
+    )
     mp_policy = MixedPrecision(
         param_dtype=torch.bfloat16,
         reduce_dtype=torch.bfloat16,
@@ -247,9 +255,10 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
                 m_y = keep & gp.has_y[t]
                 m_a = keep & gp.has_y_aux[t]
 
+                cd = gp.cond[t] if gp.cond is not None else None
                 sync_ctx = fsdp_model.no_sync() if (world_size > 1 and a_idx < accum - 1) else contextlib.nullcontext()
                 with sync_ctx:
-                    s, a = fsdp_model(x, keep, gp.market[t])
+                    s, a = fsdp_model(x, keep, gp.market[t], cd) if cd is not None else fsdp_model(x, keep, gp.market[t])
                     s_f, a_f = s.float(), a.float()
                     y, ya = gp.y[t], gp.y_aux[t]
                     batch_event_weights = (
@@ -310,6 +319,8 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
                 "config": cfg.__dict__,
                 "n_features": gp.F,
                 "n_market": gp.M,
+                "n_condition": gp.C,
+                "conditioning_mode": str(getattr(cfg, "conditioning_mode", "none")),
                 "best_val_ic": best_ic,
                 "epochs_done": ep + 1,
             },

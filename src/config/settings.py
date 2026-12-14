@@ -133,6 +133,7 @@ class StockFormerSettings(BaseSettings):
     use_event_weighted_loss: bool = False
     event_loss_strength: float = 1.0
     use_long_short_gate: bool = False
+    conditioning_mode: str = "none"  # none | film | cross_attn | hybrid
 
     class Config:
         env_prefix = "SF_"

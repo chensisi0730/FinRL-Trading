@@ -241,6 +241,8 @@ class SFConfig:
     x_layers: int = 2                  # cross-sectional transformer layers (across stocks)
     heads: int = 8
     dropout: float = 0.15
+    conditioning_mode: str = "none"    # "none" | "film" | "cross_attn" | "hybrid" (AdaLN-Zero FiLM + Cross-Attention)
+    condition_tokens: int = 4          # number of multi-aspect stock-event memory slots for cross_attn/hybrid
 
     # -------------------------------------------------------------- training
     horizon: int = 21                  # main label: forward bars return rank (21d for 1d; 35h=5d for 1h)
