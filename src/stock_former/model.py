@@ -102,8 +102,19 @@ class StockFormer(nn.Module):
             x = x[..., :self.n_features]
         if mkt.shape[-1] > self.n_market:
             mkt = mkt[..., :self.n_market]
-        if cond is not None and self.n_condition > 0 and cond.shape[-1] > self.n_condition:
-            cond = cond[..., :self.n_condition]
+        if self.n_condition > 0:
+            if cond is None:
+                raise ValueError(
+                    f"StockFormer(conditioning_mode={self.conditioning_mode!r}, n_condition={self.n_condition}) "
+                    "requires event condition tensor `cond`, but received None"
+                )
+            if cond.shape[-1] < self.n_condition:
+                raise ValueError(
+                    f"Condition tensor dim mismatch: model expects n_condition={self.n_condition}, "
+                    f"but received cond.shape[-1]={cond.shape[-1]}"
+                )
+            if cond.shape[-1] > self.n_condition:
+                cond = cond[..., :self.n_condition]
         B, L, N, Fe = x.shape
         # [B, L, N, F] -> [B*N, n_tok, patch*F]
         h = x.permute(0, 2, 1, 3).reshape(B * N, self.n_tok, self.patch * Fe)

@@ -276,9 +276,9 @@ def enrich_causal_surprise_metrics(raw_frame: pd.DataFrame) -> pd.DataFrame:
         group = group.sort_values("effective_date").reset_index(drop=True)
         num_rows = len(group)
 
-        eps_actual = pd.to_numeric(group["eps_actual"], errors="coerce").to_numpy(dtype=np.float64)
-        eps_diff = pd.to_numeric(group["eps_surprise_diff"], errors="coerce").to_numpy(dtype=np.float64)
-        surprise_pct = pd.to_numeric(group["eps_surprise_pct"], errors="coerce").to_numpy(dtype=np.float64)
+        eps_actual = pd.to_numeric(group["eps_actual"], errors="coerce").to_numpy(dtype=np.float64, copy=True)
+        eps_diff = pd.to_numeric(group["eps_surprise_diff"], errors="coerce").to_numpy(dtype=np.float64, copy=True)
+        surprise_pct = pd.to_numeric(group["eps_surprise_pct"], errors="coerce").to_numpy(dtype=np.float64, copy=True)
 
         # Fill missing eps_diff with seasonal random-walk diff (EPS_q - EPS_{q-4}) strictly causally
         for idx in range(num_rows):
@@ -352,6 +352,7 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", default=True, help="Skip tickers already present in output CSV")
     parser.add_argument("--force", action="store_true", help="Re-fetch all tickers from scratch")
     parser.add_argument("--refresh-recent", action="store_true", help="Re-fetch tickers whose latest release is >90d old")
+    parser.add_argument("--retry-fallback", action="store_true", help="Re-fetch tickers that only have local fallback rows")
     parser.add_argument("--proxy", help="Optional HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:7890)")
     args = parser.parse_args()
 
@@ -362,6 +363,7 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / "earnings_surprise_history.csv"
+    raw_ckpt_path = out_dir / "earnings_surprise_raw_ckpt.csv"
     summary_path = out_dir / "summary.json"
 
     trading_dates = load_trading_calendar_dates()
@@ -370,14 +372,18 @@ def main() -> None:
 
     existing_df = pd.DataFrame()
     done_tickers: set[str] = set()
-    if csv_path.exists() and not args.force:
-        existing_df = pd.read_csv(csv_path)
+    resume_source = csv_path if csv_path.exists() else (raw_ckpt_path if raw_ckpt_path.exists() else None)
+    if resume_source is not None and not args.force:
+        existing_df = pd.read_csv(resume_source)
         if not existing_df.empty and "ticker" in existing_df.columns:
             existing_df["ticker"] = existing_df["ticker"].map(normalize_ticker_symbol)
             if args.refresh_recent:
                 cutoff = (pd.Timestamp.today() - pd.Timedelta(days=90)).strftime("%Y-%m-%d")
                 latest_by_ticker = existing_df.groupby("ticker")["effective_date"].max()
                 done_tickers = set(latest_by_ticker[latest_by_ticker >= cutoff].index)
+            elif args.retry_fallback:
+                yahoo_only = existing_df[existing_df["source"] == "yahoo_earnings"]
+                done_tickers = set(yahoo_only["ticker"].unique())
             elif args.resume:
                 done_tickers = set(existing_df["ticker"].unique())
 
@@ -413,6 +419,10 @@ def main() -> None:
                         f"rows={len(fetched_rows)} empty={len(empty_tickers)} ({elapsed:.1f}s)",
                         flush=True,
                     )
+                if completed_idx % 100 == 0 and fetched_rows:
+                    partial_df = pd.DataFrame(fetched_rows)
+                    ckpt_df = pd.concat([existing_df, partial_df], ignore_index=True) if not existing_df.empty else partial_df
+                    ckpt_df.to_csv(raw_ckpt_path, index=False)
 
     # Local offline fallback for tickers that Yahoo could not serve (e.g. recently acquired/delisted)
     if empty_tickers:
@@ -427,8 +437,8 @@ def main() -> None:
 
     new_df = pd.DataFrame(fetched_rows)
     if not existing_df.empty and not new_df.empty:
-        # Keep existing records for tickers not re-fetched; merge newly fetched tickers
-        combined_df = pd.concat([existing_df, new_df], ignore_index=True)
+        # Place freshly fetched rows first so --refresh-recent updates supersede stale rows
+        combined_df = pd.concat([new_df, existing_df], ignore_index=True)
     elif not new_df.empty:
         combined_df = new_df
     else:
@@ -439,6 +449,8 @@ def main() -> None:
 
     enriched_df = enrich_causal_surprise_metrics(combined_df)
     enriched_df.to_csv(csv_path, index=False)
+    if raw_ckpt_path.exists():
+        raw_ckpt_path.unlink(missing_ok=True)
 
     covered_tickers = int(enriched_df["ticker"].nunique())
     with_estimate = int(enriched_df["eps_estimate"].notna().sum())

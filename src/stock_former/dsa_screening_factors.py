@@ -229,7 +229,7 @@ def compute_dsa_screening_factor_dict(
     volume_ratio_20 = (clean_volume / (prior_volume_mean_20 + 1e-6)).clip(0.0, 20.0)
 
     # 20-bar volatility, max drawdown, and ATR(14) / ATR(20)
-    simple_return = clean_close.pct_change()
+    simple_return = clean_close.pct_change(fill_method=None)
     annualized_volatility_20_pct = (
         simple_return.rolling(20, min_periods=10).std() * np.sqrt(float(bars_per_year)) * 100.0
     )

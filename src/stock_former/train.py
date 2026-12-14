@@ -711,6 +711,51 @@ def train_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> List[StockFormer
     return models
 
 
+def sync_cfg_from_checkpoint(cfg: SFConfig, explicit_flags: Optional[set[str]] = None) -> SFConfig:
+    """For ``signal`` inference, auto-sync feature & architecture flags from ``final_model.pt``."""
+    ckpt_path = Path(cfg.out_dir) / "final_model.pt"
+    if not ckpt_path.exists():
+        return cfg
+    try:
+        st = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    except Exception:  # noqa: BLE001
+        return cfg
+    c = st.get("config") or {}
+    if not isinstance(c, dict):
+        return cfg
+    explicit = explicit_flags or set()
+
+    if "sentiment" not in explicit:
+        if "use_sentiment_factors" in c:
+            cfg.use_sentiment_factors = bool(c["use_sentiment_factors"])
+        if "sentiment_mode" in c:
+            cfg.sentiment_mode = str(c["sentiment_mode"])
+        if "use_news_features" in c:
+            cfg.use_news_features = bool(c["use_news_features"])
+    if "dsa_screening" not in explicit and "use_dsa_screening_factors" in c:
+        cfg.use_dsa_screening_factors = bool(c["use_dsa_screening_factors"])
+    if "sec_events" not in explicit and "use_sec_event_factors" in c:
+        cfg.use_sec_event_factors = bool(c["use_sec_event_factors"])
+    if "earnings_surprise" not in explicit and "use_earnings_surprise_factors" in c:
+        cfg.use_earnings_surprise_factors = bool(c["use_earnings_surprise_factors"])
+    if "conditioning" not in explicit:
+        cfg.conditioning_mode = str(st.get("conditioning_mode", c.get("conditioning_mode", cfg.conditioning_mode)))
+    if "condition_tokens" not in explicit and "condition_tokens" in c:
+        cfg.condition_tokens = int(c["condition_tokens"])
+    if "lookback" not in explicit and "lookback" in c:
+        cfg.lookback = int(c["lookback"])
+    if "patch" not in explicit and "patch" in c:
+        cfg.patch = int(c["patch"])
+
+    print(
+        f"[signal] synced flags from {ckpt_path}: sentiment={cfg.effective_sentiment_mode()} "
+        f"dsa_screening={cfg.use_dsa_screening_factors} sec_events={cfg.use_sec_event_factors} "
+        f"earnings={cfg.use_earnings_surprise_factors} cond={cfg.conditioning_mode}(C={st.get('n_condition', 0)})",
+        flush=True,
+    )
+    return cfg
+
+
 def load_final(cfg: SFConfig, device: torch.device) -> List[StockFormer]:
     st = torch.load(Path(cfg.out_dir) / "final_model.pt", map_location="cpu", weights_only=False)
     c = st["config"]
@@ -733,8 +778,15 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
     # Auto-attach condition tensor if loaded checkpoint uses FiLM/Cross-Attention conditioning
     if models and getattr(models[0], "conditioning_mode", "none") != "none" and getattr(models[0], "n_condition", 0) > 0:
-        if "cond" not in panel or panel["cond"].shape[2] == 0:
+        expected_cond_dim = int(getattr(models[0], "n_condition", 0))
+        current_cond_dim = int(panel["cond"].shape[2]) if ("cond" in panel and panel["cond"].ndim == 3) else 0
+        if current_cond_dim < expected_cond_dim:
             from .conditioning import build_condition_context_tensor
+            from .earnings_surprise_features import (
+                DEFAULT_EARNINGS_CSV,
+                attach_earnings_surprise_features,
+                build_earnings_surprise_cache_for_panel,
+            )
             from .sec_event_features import build_sec_event_cache_for_panel
 
             is_hourly = str(getattr(cfg, "timeframe", "1d")).lower() == "1h"
@@ -745,6 +797,20 @@ def latest_signal(cfg: SFConfig, panel: Dict[str, np.ndarray], models: List[Stoc
                 if is_hourly
                 else Path(cfg.data_dir) / "news_sentiment_cache.sqlite"
             )
+            if expected_cond_dim > 8 and DEFAULT_EARNINGS_CSV.exists():
+                ear_cache_name = "earnings_surprise_features_1h.npz" if is_hourly else "earnings_surprise_features.npz"
+                ear_cache_path = Path(cfg.data_dir) / ear_cache_name
+                panel = attach_earnings_surprise_features(
+                    panel=panel,
+                    cache_path=ear_cache_path,
+                    enabled=True,
+                    auto_build_fn=lambda: build_earnings_surprise_cache_for_panel(
+                        panel_dates=panel["dates"],
+                        panel_tickers=panel["tickers"],
+                        cache_path=ear_cache_path,
+                        earnings_csv_path=DEFAULT_EARNINGS_CSV,
+                    ),
+                )
             cond_tensor, cond_names = build_condition_context_tensor(
                 panel=panel,
                 sec_cache_path=sec_cache_path,

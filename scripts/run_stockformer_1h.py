@@ -428,6 +428,27 @@ def main() -> None:
 
     if not args.batch_dates:
         cfg.auto_fit_free_vram()
+    if args.command == "signal":
+        from src.stock_former.train import sync_cfg_from_checkpoint
+
+        explicit_flags = set()
+        if args.sentiment is not None or args.with_sentiment or args.no_sentiment:
+            explicit_flags.add("sentiment")
+        if args.with_dsa_screening or args.no_dsa_screening:
+            explicit_flags.add("dsa_screening")
+        if args.with_sec_events or args.no_sec_events:
+            explicit_flags.add("sec_events")
+        if args.with_earnings_surprise or args.no_earnings_surprise:
+            explicit_flags.add("earnings_surprise")
+        if args.conditioning is not None:
+            explicit_flags.add("conditioning")
+        if args.condition_tokens is not None:
+            explicit_flags.add("condition_tokens")
+        if args.lookback is not None:
+            explicit_flags.add("lookback")
+        if args.patch is not None:
+            explicit_flags.add("patch")
+        sync_cfg_from_checkpoint(cfg, explicit_flags=explicit_flags)
     panel = data_1h.load_panel_1h(cfg, rebuild=args.rebuild)
     if rank == 0:
         print(
