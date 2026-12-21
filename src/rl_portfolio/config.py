@@ -62,6 +62,13 @@ class RLConfig:
     smooth: float = 0.3                # EMA rate for weights (1.0 = raw, no smoothing)
     test_years: List[int] = field(default_factory=lambda: [2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025])
 
+    # Individual-stock mode (20-year daily universe instead of the 20 ETFs)
+    universe_mode: str = "etf"         # "etf" (default, Yahoo 20 ETFs) | "stocks" (20y daily individual stocks)
+    raw_csv: str = "data/top500_20y_daily/top500_combined_20y_daily.csv"
+    membership_csv: str = "data/sp500_historical_constituents.csv"
+    use_membership: bool = True        # filter by historical S&P 500 membership (survivorship-bias control)
+    min_history: int = 252             # min trading days of history before a stock is eligible
+
     # Paths
     data_dir: str = "data/rl_portfolio"
     out_dir: str = "src/strategies/output/rl_portfolio"

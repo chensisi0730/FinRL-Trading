@@ -51,6 +51,13 @@ def build_cfg(args) -> RLConfig:
         cfg.test_years = [int(y) for y in args.years.split(",")]
     if args.start:
         cfg.start = args.start
+    if args.stocks:
+        cfg.universe_mode = "stocks"
+        if not args.top_k:
+            cfg.top_k = 25   # default concentration for the 499-name stock universe
+        if not args.batch_size:
+            cfg.batch_size = 64   # 499 assets + hidden=128 -> [B*N,H,T] activations must fit 32 GiB
+        cfg.out_dir = "src/strategies/output/rl_portfolio_stocks"
     cfg.compile = bool(args.compile)
     if args.quick:
         cfg.epochs = min(cfg.epochs, 4)
@@ -85,6 +92,8 @@ def main() -> None:
     ap.add_argument("--smooth", type=float, help="weight EMA rate (0.05-0.3 trades less, 1.0 = raw)")
     ap.add_argument("--years", help="comma-separated OOS test years, e.g. 2023,2024,2025")
     ap.add_argument("--start", help="data start date, default 2010-01-01")
+    ap.add_argument("--stocks", action="store_true",
+                    help="use the 20y daily individual-stock universe (499 names + S&P 500 membership filter)")
     ap.add_argument("--compile", action="store_true", help="torch.compile the model")
     ap.add_argument("--quick", action="store_true", help="tiny smoke-test run")
     # execution
@@ -106,12 +115,23 @@ def main() -> None:
 
     if args.command in ("train", "all"):
         require_torch_cuda(cfg)
-        data_mod.ensure_data(cfg, proxies)
-        feats, market, rets, dates, tickers = data_mod.prepare(cfg)
+        if cfg.universe_mode != "stocks":
+            data_mod.ensure_data(cfg, proxies)
+        feats, market, rets, dates, tickers, eligible = data_mod.prepare(cfg)
         print(f"Data: {len(dates)} days x {len(tickers)} assets x {feats.shape[2]} features "
               f"({dates[0]} -> {dates[-1]})")
+        spy_ret = qqq_ret = None
+        if cfg.universe_mode == "stocks":
+            import numpy as np
+            import pandas as pd
+            spy_close, qqq_close = data_mod.load_market_benchmark(cfg)
+            dts = pd.to_datetime(dates)
+            if spy_close is not None:
+                spy_ret = spy_close.reindex(dts).pct_change().to_numpy(dtype=np.float32)
+            if qqq_close is not None:
+                qqq_ret = qqq_close.reindex(dts).pct_change().to_numpy(dtype=np.float32)
         from src.rl_portfolio.train import run_pipeline
-        run_pipeline(cfg, feats, market, rets, dates, tickers)
+        run_pipeline(cfg, feats, market, rets, eligible, dates, tickers, spy_ret, qqq_ret)
 
     elif args.command == "backtest":
         import pandas as pd
@@ -123,8 +143,9 @@ def main() -> None:
 
     elif args.command == "signal":
         require_torch_cuda(cfg)
-        data_mod.ensure_data(cfg, proxies)
-        feats, market, rets, dates, tickers = data_mod.prepare(cfg)
+        if cfg.universe_mode != "stocks":
+            data_mod.ensure_data(cfg, proxies)
+        feats, market, rets, dates, tickers, eligible = data_mod.prepare(cfg)
         from src.rl_portfolio.model import PortfolioNet
         from src.rl_portfolio.train import latest_signal
         state = torch.load(Path(cfg.out_dir) / "final_model.pt", map_location="cpu", weights_only=False)
@@ -140,7 +161,7 @@ def main() -> None:
                              use_learned_gate=saved.get("use_learned_gate", cfg.use_learned_gate))
         model.load_state_dict(state["state_dict"])
         model.to(cfg.device)
-        latest_signal(cfg, feats, market, rets, dates, model)
+        latest_signal(cfg, feats, market, rets, eligible, dates, model)
 
     elif args.command == "execute":
         from src.rl_portfolio.execute import execute

@@ -7,7 +7,7 @@ import math
 import random
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -27,12 +27,14 @@ def set_seed(seed: int) -> None:
 
 
 class WindowDataset(Dataset):
-    """Sample i -> features [t-T+1 .. t], market state at t, next-day returns rets[t+1]."""
+    """Sample i -> features [t-T+1 .. t], market state at t, next-day returns rets[t+1],
+    and the per-asset eligibility mask at t (None in ETF mode)."""
 
-    def __init__(self, feats, market, rets, indices, lookback: int):
+    def __init__(self, feats, market, rets, eligible, indices, lookback: int):
         self.feats = feats
         self.market = market
         self.rets = rets
+        self.eligible = eligible
         self.idx = indices
         self.T = lookback
 
@@ -44,7 +46,8 @@ class WindowDataset(Dataset):
         x = self.feats[t - self.T + 1 : t + 1]
         m = self.market[t]
         y = self.rets[t + 1]
-        return torch.from_numpy(x), torch.from_numpy(m), torch.from_numpy(y)
+        e = self.eligible[t] if self.eligible is not None else np.ones(self.rets.shape[1], dtype=bool)
+        return torch.from_numpy(x), torch.from_numpy(m), torch.from_numpy(y), torch.from_numpy(e)
 
 
 def valid_indices(dates: np.ndarray, mask: np.ndarray, lookback: int, n_dates: int) -> np.ndarray:
@@ -52,7 +55,7 @@ def valid_indices(dates: np.ndarray, mask: np.ndarray, lookback: int, n_dates: i
     return idx[(idx >= lookback - 1) & (idx <= n_dates - 2)]
 
 
-def _forward_weights(model, feats, market, idxs, lookback, device, batch=2048) -> np.ndarray:
+def _forward_weights(model, feats, market, eligible, idxs, lookback, device, batch=2048) -> np.ndarray:
     model.eval()
     outs = []
     with torch.no_grad():
@@ -62,14 +65,18 @@ def _forward_weights(model, feats, market, idxs, lookback, device, batch=2048) -
             ms = market[chunk]
             x = torch.from_numpy(xs).to(device, non_blocking=True)
             m = torch.from_numpy(ms).to(device, non_blocking=True)
+            if eligible is not None:
+                e = torch.from_numpy(eligible[chunk]).to(device, non_blocking=True)
+            else:
+                e = None
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                w, _ = model(x, m)
+                w, _ = model(x, m, e)
             outs.append(w.float().cpu().numpy())
     return np.concatenate(outs) if outs else np.zeros((0, feats.shape[1] + 1))
 
 
-def _realized(model, feats, market, rets, idxs, lookback, device, smooth: float = 0.0):
-    w = _forward_weights(model, feats, market, idxs, lookback, device)
+def _realized(model, feats, market, rets, eligible, idxs, lookback, device, smooth: float = 0.0):
+    w = _forward_weights(model, feats, market, eligible, idxs, lookback, device)
     if smooth and smooth < 1.0 and len(w) > 1:
         w_s = w.copy()
         for i in range(1, len(w_s)):
@@ -96,9 +103,9 @@ def _objective_score(r: np.ndarray, objective: str, risk_aversion: float = 2.0) 
     return float(np.log1p(np.clip(r, -0.95, None)).mean() * 252.0)
 
 
-def train_one(cfg: RLConfig, feats, market, rets, train_idx, val_idx, verbose=True):
+def train_one(cfg: RLConfig, feats, market, rets, eligible, train_idx, val_idx, verbose=True):
     device = torch.device(cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu")
-    ds = WindowDataset(feats, market, rets, train_idx, cfg.lookback)
+    ds = WindowDataset(feats, market, rets, eligible, train_idx, cfg.lookback)
     dl = DataLoader(ds, batch_size=cfg.batch_size, shuffle=True, drop_last=len(ds) > cfg.batch_size,
                     num_workers=0, pin_memory=(device.type == "cuda"))
     model = PortfolioNet(n_assets=feats.shape[1], n_features=feats.shape[2], hidden=cfg.hidden,
@@ -119,12 +126,13 @@ def train_one(cfg: RLConfig, feats, market, rets, train_idx, val_idx, verbose=Tr
     for ep in range(1, cfg.epochs + 1):
         model.train()
         losses = []
-        for x, m, y in dl:
+        for x, m, y, e in dl:
             x = x.to(device, non_blocking=True)
             m = m.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
+            e = e.to(device, non_blocking=True)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                w, scores = model(x, m)
+                w, scores = model(x, m, e)
                 loss, _, _ = portfolio_loss(
                     w, scores, y, cfg.objective, cfg.aux_weight,
                     cfg.concentration_penalty, cfg.risk_aversion,
@@ -136,7 +144,7 @@ def train_one(cfg: RLConfig, feats, market, rets, train_idx, val_idx, verbose=Tr
             losses.append(float(loss.detach()))
         sched.step()
 
-        val_r, _ = _realized(model, feats, market, rets, val_idx, cfg.lookback, device, cfg.smooth)
+        val_r, _ = _realized(model, feats, market, rets, eligible, val_idx, cfg.lookback, device, cfg.smooth)
         val_score = _objective_score(val_r, cfg.objective, cfg.risk_aversion)
         if verbose:
             print(f"  epoch {ep:>3}/{cfg.epochs}  loss {-np.mean(losses):+.4f}  "
@@ -166,12 +174,13 @@ def _weights_to_json(cfg: RLConfig, weights: np.ndarray, date: str) -> Dict:
             "model": "rl_portfolio_v2"}
 
 
-def walk_forward(cfg: RLConfig, feats, market, rets, dates, tickers: List[str]):
+def walk_forward(cfg: RLConfig, feats, market, rets, eligible, dates, tickers: List[str],
+                 spy_ret: Optional[np.ndarray] = None, qqq_ret: Optional[np.ndarray] = None):
     dts = pd.to_datetime(dates)
     n_dates = len(dates)
     records = []
-    spy = rets[:, tickers.index("SPY")] if "SPY" in tickers else rets.mean(axis=1)
-    qqq = rets[:, tickers.index("QQQ")] if "QQQ" in tickers else spy
+    spy = rets[:, tickers.index("SPY")] if "SPY" in tickers else (spy_ret if spy_ret is not None else rets.mean(axis=1))
+    qqq = rets[:, tickers.index("QQQ")] if "QQQ" in tickers else (qqq_ret if qqq_ret is not None else spy)
     ew = rets.mean(axis=1)
 
     for year in cfg.test_years:
@@ -189,10 +198,10 @@ def walk_forward(cfg: RLConfig, feats, market, rets, dates, tickers: List[str]):
 
         print(f"\n[fold {year}] train {len(train_idx)} | val {len(val_idx)} | test {len(test_idx)} samples")
         t0 = time.time()
-        model, best_val = train_one(cfg, feats, market, rets, train_idx, val_idx)
+        model, best_val = train_one(cfg, feats, market, rets, eligible, train_idx, val_idx)
         print(f"  fold {year} done in {time.time() - t0:.1f}s, best val {cfg.objective} {best_val:+.3f}")
 
-        r, w = _realized(model, feats, market, rets, test_idx, cfg.lookback,
+        r, w = _realized(model, feats, market, rets, eligible, test_idx, cfg.lookback,
                          device=torch.device(cfg.device if torch.cuda.is_available() else "cpu"),
                          smooth=cfg.smooth)
         for i, t in enumerate(test_idx):
@@ -227,14 +236,14 @@ def walk_forward(cfg: RLConfig, feats, market, rets, dates, tickers: List[str]):
     return table, df
 
 
-def train_final(cfg: RLConfig, feats, market, rets, dates):
+def train_final(cfg: RLConfig, feats, market, rets, eligible, dates):
     set_seed(cfg.seed)
     n_dates = len(dates)
     all_mask = np.ones(n_dates, dtype=bool)
     idx = valid_indices(dates, all_mask, cfg.lookback, n_dates)
     val_idx = idx[-252:]
     train_idx = idx[:-252]
-    model, best_val = train_one(cfg, feats, market, rets, train_idx, val_idx)
+    model, best_val = train_one(cfg, feats, market, rets, eligible, train_idx, val_idx)
     print(f"Final model trained, val {cfg.objective} {best_val:+.3f}")
     out = Path(cfg.out_dir) / "final_model.pt"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -243,14 +252,18 @@ def train_final(cfg: RLConfig, feats, market, rets, dates):
     return model
 
 
-def latest_signal(cfg: RLConfig, feats, market, rets, dates, model) -> Dict:
+def latest_signal(cfg: RLConfig, feats, market, rets, eligible, dates, model) -> Dict:
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
     t = len(dates) - 1
     x = torch.from_numpy(feats[t - cfg.lookback + 1 : t + 1]).unsqueeze(0).to(device)
     m = torch.from_numpy(market[t]).unsqueeze(0).to(device)
+    if eligible is not None:
+        e = torch.from_numpy(eligible[t]).unsqueeze(0).to(device)
+    else:
+        e = None
     model.eval()
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-        w, _ = model(x, m)
+        w, _ = model(x, m, e)
     w = w.float().cpu().numpy()[0]
     # blend with previous signal to avoid daily churn
     out = Path(cfg.data_dir) / "weights_latest.json"
@@ -274,9 +287,10 @@ def latest_signal(cfg: RLConfig, feats, market, rets, dates, model) -> Dict:
     return signal
 
 
-def run_pipeline(cfg: RLConfig, feats, market, rets, dates, tickers: List[str]):
+def run_pipeline(cfg: RLConfig, feats, market, rets, eligible, dates, tickers: List[str],
+                 spy_ret: Optional[np.ndarray] = None, qqq_ret: Optional[np.ndarray] = None):
     set_seed(cfg.seed)
-    table, _ = walk_forward(cfg, feats, market, rets, dates, tickers)
-    model = train_final(cfg, feats, market, rets, dates)
-    latest_signal(cfg, feats, market, rets, dates, model)
+    table, _ = walk_forward(cfg, feats, market, rets, eligible, dates, tickers, spy_ret, qqq_ret)
+    model = train_final(cfg, feats, market, rets, eligible, dates)
+    latest_signal(cfg, feats, market, rets, eligible, dates, model)
     return table

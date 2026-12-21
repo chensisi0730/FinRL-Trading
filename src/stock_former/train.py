@@ -738,6 +738,10 @@ def sync_cfg_from_checkpoint(cfg: SFConfig, explicit_flags: Optional[set[str]] =
         cfg.use_sec_event_factors = bool(c["use_sec_event_factors"])
     if "earnings_surprise" not in explicit and "use_earnings_surprise_factors" in c:
         cfg.use_earnings_surprise_factors = bool(c["use_earnings_surprise_factors"])
+    if "us_macro" not in explicit and "use_us_macro_factors" in c:
+        cfg.use_us_macro_factors = bool(c["use_us_macro_factors"])
+    if "futures_macro" not in explicit and "use_futures_macro_factors" in c:
+        cfg.use_futures_macro_factors = bool(c["use_futures_macro_factors"])
     if "conditioning" not in explicit:
         cfg.conditioning_mode = str(st.get("conditioning_mode", c.get("conditioning_mode", cfg.conditioning_mode)))
     if "condition_tokens" not in explicit and "condition_tokens" in c:
@@ -750,7 +754,9 @@ def sync_cfg_from_checkpoint(cfg: SFConfig, explicit_flags: Optional[set[str]] =
     print(
         f"[signal] synced flags from {ckpt_path}: sentiment={cfg.effective_sentiment_mode()} "
         f"dsa_screening={cfg.use_dsa_screening_factors} sec_events={cfg.use_sec_event_factors} "
-        f"earnings={cfg.use_earnings_surprise_factors} cond={cfg.conditioning_mode}(C={st.get('n_condition', 0)})",
+        f"earnings={cfg.use_earnings_surprise_factors} us_macro={cfg.use_us_macro_factors} "
+        f"futures_macro={cfg.use_futures_macro_factors} "
+        f"cond={cfg.conditioning_mode}(C={st.get('n_condition', 0)})",
         flush=True,
     )
     return cfg

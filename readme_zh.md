@@ -530,6 +530,89 @@ $PY scripts/run_stockformer.py all \
     --out-dir src/strategies/output/stock_former_full_pead
 ```
 
+### 2.11 美国宏观与 VIX 市场状态特征（`--with-us-macro`）
+
+针对大盘系统性波动与估值周期切换，新增独立宏观特征模块 `src/stock_former/us_macro_features.py`，自动读取 `data/us_macro/` 与 `data/vix_20year_hourly/vix_20year_1h.csv`，为日线（`1d`）与小时线（`1h`）面板提供 **13 条严格因果的市场宏观上下文通道（`US_MACRO_MARKET_FEATURES`）**，并同步接入 `FiLM / Cross-Attention` 条件调制分支：
+
+- **VIX 恐慌指数（6 条，日线 CBOE 实时 / 小时线 IB RTH 对齐，0 天滞后）**：`macro_vix_level_log`、`macro_vix_return_5d`、`macro_vix_ma21_ratio`、`macro_vix_ma63_ratio`、`macro_vix_intraday_range`、`macro_vix_term_proxy`。
+- **Shiller 标普 500 估值周期（4 条，月频，强制顺延 `+35` 天发布滞后）**：`macro_shiller_cape_log`、`macro_sp500_pe_log`、`macro_sp500_dividend_yield`、`macro_shiller_cape_yoy`。
+- **美国宏观基本面（3 条，World Bank 年频，强制顺延 `+90` 天发布滞后）**：`macro_buffett_ratio_log`（巴菲特指数对数）、`macro_us_gdp_yoy_growth`（名义 GDP 同比增速）、`macro_buffett_ratio_delta`（巴菲特指数年度变化）。
+- **标准化与防未来函数**：全部 13 条通道均采用严格因果的**扩展窗口（Expanding Window）标准化**并裁剪至 `[-5, 5]`，分别缓存于 `data/stock_former/us_macro_features.npz` 与 `data/stock_former_1h/us_macro_features_1h.npz`。
+
+```bash
+# 日线（1d）叠加美国宏观与 VIX 市场状态特征全流程训练（F=58, M=22, cond=hybrid(C=16) + 30% 做空上限）
+$PY scripts/run_stockformer.py all --hw 5090 \
+    --sentiment dsa --with-dsa-screening --with-sec-events --with-earnings-surprise --with-us-macro \
+    --event-weighted-loss --conditioning hybrid --short-ratio 0.30 --long-short-gate \
+    --batch-dates 48 --compile --out-dir src/strategies/output/stock_former_full_macro_20261216
+
+# 1 小时线（1h，20 年全面板 D=34970, N=499, F=58, M=24, cond=hybrid(C=16)）全流程训练
+$PY scripts/run_stockformer_1h.py all --hw 5090 --compile --checkpointing \
+    --batch-dates 24 --grad-accum 2 \
+    --sentiment dsa --with-dsa-screening --with-sec-events --with-earnings-surprise --with-us-macro \
+    --event-weighted-loss --long-short-gate \
+    --conditioning hybrid --condition-tokens 16 \
+    --out-dir src/strategies/output/stock_former_1h_full_macro_20261216
+```
+
+> 2026-12-16 RTX 5090 日线（`1d`）实测（2015–2026 样本外，扣 10bps 成本，30% 做空上限）：叠加 `--with-us-macro` 后，验证集集成平均 IC 由 `+0.0563` 提升至 **`+0.0630`**，最大回撤由 `-27.51%` 收敛至 **`-23.74%`**（Calmar 比率由 `0.46` 提升至 **`0.50`**），样本外净年化 `11.75%`、Sharpe `0.88`（对比同配置无宏观基线 `stock_former_full_pead_20261214`：净年化 `12.73%`、Sharpe `0.91`、MaxDD `-27.51%`）。
+>
+> 2026-12-17 RTX 5090 小时线（`1h`）实测（2007–2026 全量 34,970 根 1h K 线，2015–2026 完整 12 折样本外 20,925 根，扣 10bps 成本，耗时约 22.2 小时）：验证集集成平均 IC **`+0.0368`**、测试集平均 IC **`+0.0268`**；纯多头 `Top25 + LSGate` 样本外总收益 **`+471.70%`**、净年化 **`15.83%`**、Sharpe **`0.72`**（跑赢同期 SPY 年化 `11.15%` / 同池等权 `13.63%` / 同规则动量 `7.29%`，其中 2020 年 `+40.29%`、2022 熊市仅 `-1.38%`、2025 年 `+22.17%`、2026 年 `+42.34%`）；叠回 3 成做空（`L/S 70%/30% + LSGate`）后最大回撤由 `-53.09%` 收窄至 **`-39.23%`**（年化波动率降至 `15.13%`）。
+
+### 2.12 跨资产期货宏观状态特征（`--with-futures-macro`）
+
+为了在不破坏标普 500 个股横截面排序契约的前提下引入利率、商品通胀与股债相关性等跨资产信号，新增独立低耦合模块 `src/stock_former/futures_macro_features.py`，自动读取 `data/futures_daily/futures_daily_combined.csv`（2000–2026 全历史），为日线（`1d`）与小时线（`1h`）面板提供 **16 条严格因果的期货市场状态上下文通道（`FUTURES_MACRO_MARKET_FEATURES`）**，并同步接入 `FiLM / Cross-Attention` 条件调制分支：
+
+- **美债利率与收益率曲线（4 条）**：`futures_zn_return_21d`（10 年美债 21 日趋势）、`futures_zn_return_63d`（63 日季度趋势）、`futures_yield_curve_slope_21d`（30 年 `ZB` 减 2 年 `ZT` 曲线斜率代理）、`futures_zn_volatility_21d`（10 年美债 21 日波动率）。
+- **大宗商品与通胀/工业周期（6 条）**：`futures_cl_return_21d` / `futures_cl_return_63d`（WTI 原油趋势）、`futures_hg_return_21d`（铜）、`futures_gc_return_21d`（黄金）、`futures_copper_gold_ratio_21d`（铜金比 `HG - GC` 风险偏好）、`futures_agri_basket_return_21d`（玉米 `ZC` + 大豆 `ZS` 等权农产品通胀篮子）。
+- **股指期货风格分化与风险结构（4 条）**：`futures_nq_es_spread_21d`（纳指 100 相对标普 500）、`futures_nq_ym_spread_21d`（纳指 100 相对道指成长/价值分化）、`futures_es_ma63_ratio`（标普 500 相对 63 日均线偏离）、`futures_es_volatility_21d`（标普 500 21 日波动率）。
+- **跨资产相关性状态（2 条）**：`futures_stock_bond_corr_63d`（股债 63 日滚动相关性，识别通胀加息共振 vs 避险跷跷板）、`futures_stock_gold_corr_63d`（股金 63 日滚动相关性）。
+- **健壮性与防未来函数**：自动清洗非正价格异常（如 2020-04-20 原油负油价），对单日对数收益做 `[-0.25, +0.25]` 温和截断以削弱未复权换月跳空；小时线（`1h`）强制向后滞后 1 个交易日（盘中仅可见前一日期货收盘），全部 16 条通道经严格因果扩展窗口标准化并截断至 `[-5, 5]`，缓存于 `data/stock_former/futures_macro_features.npz` 与 `data/stock_former_1h/futures_macro_features_1h.npz`。
+
+```bash
+# 日线（1d）叠加跨资产期货宏观特征训练（建议放入独立 runs 目录做消融对比）
+$PY scripts/run_stockformer.py all --hw 5090 \
+    --with-futures-macro --conditioning film \
+    --short-ratio 0.30 --long-short-gate \
+    --compile --out-dir src/strategies/output/runs/20261218_futures_macro
+
+# 日线（1d）叠加完整宏观（US Macro + 跨资产期货，M 通道自动扩容 +16）
+$PY scripts/run_stockformer.py all --hw 5090 \
+    --sentiment dsa --with-dsa-screening --with-sec-events --with-earnings-surprise \
+    --with-us-macro --with-futures-macro \
+    --event-weighted-loss --conditioning hybrid --short-ratio 0.30 --long-short-gate \
+    --batch-dates 48 --compile --out-dir src/strategies/output/runs/20261218_full_futures_macro
+
+# 小时线（1h）叠加跨资产期货宏观特征（严格前日收盘滞后，无日内前视）
+$PY scripts/run_stockformer_1h.py all --hw 5090 --compile --checkpointing \
+    --batch-dates 24 --grad-accum 2 \
+    --with-us-macro --with-futures-macro --conditioning hybrid \
+    --out-dir src/strategies/output/runs/20261218_1h_futures_macro
+```
+
+### 2.13 基于 StockFormer 的强化学习（PPO）动态多空仓位分配
+
+在不修改 StockFormer 主训练流程的前提下，新增低耦合强化学习仓位分配模块 `src/stock_former/rl_allocator.py` 与独立入口脚本 `scripts/run_stockformer_rl_allocator.py`，直接消费已保存的 `oos_scores.npy` 与面板宏观上下文，用 **PPO（近端策略优化）** 动态决策每一期调仓的 `(long_exposure, short_exposure)`：
+
+- **硬风控约束**：空头比例严格封顶 `max_short_ratio <= 0.30`（3 成上限），且 `long_exposure + short_exposure <= 1.0`（无杠杆，剩余资金留作现金防御）；底层个股选股与 SEC 事件排雷直接复用 `select_long_short_target_weights`。
+- **严格因果与无未来函数**：状态空间拼接严格因果标准化后的市场/宏观通道、`SPY` 趋势与波动、当日 StockFormer 截面打分分布、历史已结算多/空篮子收益以及组合当前回撤/波动率；按年扩张窗口滚动训练（`Walk-Forward OOS 2018–2026`，3 种子集成），并在样本外执行**真实个股级权重漂移 + 双边 10bps 交易成本**精确回测。
+
+```bash
+# 日线（1d）StockFormer + PPO 强化学习动态多空仓位分配（空头硬上限 30%）
+$PY scripts/run_stockformer_rl_allocator.py \
+    --stockformer-dir src/strategies/output/stock_former_full_macro_20261216 \
+    --device cuda
+
+# 1 小时线（1h）StockFormer + PPO 强化学习动态多空仓位分配（全 GPU 向量化并行采样）
+$PY scripts/run_stockformer_rl_allocator.py \
+    --stockformer-dir src/strategies/output/stock_former_1h_full_macro_20261216 \
+    --ppo-updates 60 --drawdown-penalty 1.0 --downside-penalty 2.0 --device cuda
+```
+
+> 2026-12-21 RTX 5090 实测（`2018–2026` 严格 9 年滚动样本外，扣 10bps 成本，空头上限 30%）：
+> - **日线（`1d`）**：`StockFormer + PPO RL` 累计总收益 **`+267.87%`**、净年化 **`15.75%`**、Sharpe **`0.86`**、MaxDD **`-31.38%`**、Calmar **`0.50`**，全面跑赢同期 `SPY`（年化 `13.38%` / Sharpe `0.75` / MaxDD `-33.72%`）与 `SPY>MA200` 趋势闸门（年化 `12.75%` / Sharpe `0.79` / MaxDD `-34.25%`），其中 2020 疫情年收益达 **`+41.4%`**、2022 熊市仅 `-1.3%`；
+> - **小时线（`1h`）**：`StockFormer + PPO RL` 累计总收益 **`+192.95%`**、净年化 **`12.88%`**、Sharpe **`0.69`**，跑赢同期 `Fixed L/S (70%/30%)`（年化 `8.63%` / Sharpe `0.58`）、`TrendGate`（年化 `7.09%` / Sharpe `0.46`）与 `SPY`（年化 `11.39%` / Sharpe `0.67`），其中 2022 大熊市自动降至 34.3% 多头 + 63.3% 现金防御并逆势取得 **`+10.8%`** 正收益。
+
 ### 3. 做模型推理（`signal`，生成最新选股信号）
 
 推理同样支持 `--sentiment`，**但要求输入维度 ≥ 模型训练时的维度**。最稳妥的做法是**训练与推理完全一致**：

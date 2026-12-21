@@ -234,6 +234,21 @@ def build_panel(cfg: SFConfig) -> Path:
             cache_path=out / "earnings_surprise_features.npz",
             earnings_csv_path=DEFAULT_EARNINGS_CSV,
         )
+    from .us_macro_features import build_us_macro_cache_for_panel
+    if Path(cfg.us_macro_dir).exists():
+        build_us_macro_cache_for_panel(
+            panel_dates=[str(d.date()) for d in dates[sl:]],
+            cache_path=out / "us_macro_features.npz",
+            macro_dir=Path(cfg.us_macro_dir),
+            vix_hourly_csv_path=Path(cfg.vix_hourly_csv),
+        )
+    from .futures_macro_features import build_futures_macro_cache_for_panel
+    if Path(cfg.futures_daily_csv).exists():
+        build_futures_macro_cache_for_panel(
+            panel_dates=[str(d.date()) for d in dates[sl:]],
+            cache_path=out / "futures_macro_features.npz",
+            futures_daily_csv_path=Path(cfg.futures_daily_csv),
+        )
     mode = cfg.effective_sentiment_mode()
     if mode != "off":
         news_npz = out / "news_features.npz"
@@ -411,6 +426,33 @@ def load_panel(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]:
             panel_tickers=panel["tickers"],
             cache_path=earnings_cache_path,
             earnings_csv_path=DEFAULT_EARNINGS_CSV,
+        ),
+    )
+    from .us_macro_features import attach_us_macro_features, build_us_macro_cache_for_panel
+
+    us_macro_cache_path = Path(cfg.data_dir) / "us_macro_features.npz"
+    panel = attach_us_macro_features(
+        panel=panel,
+        cache_path=us_macro_cache_path,
+        enabled=bool(getattr(cfg, "use_us_macro_factors", False)),
+        auto_build_fn=lambda: build_us_macro_cache_for_panel(
+            panel_dates=panel["dates"],
+            cache_path=us_macro_cache_path,
+            macro_dir=Path(cfg.us_macro_dir),
+            vix_hourly_csv_path=Path(cfg.vix_hourly_csv),
+        ),
+    )
+    from .futures_macro_features import attach_futures_macro_features, build_futures_macro_cache_for_panel
+
+    futures_macro_cache_path = Path(cfg.data_dir) / "futures_macro_features.npz"
+    panel = attach_futures_macro_features(
+        panel=panel,
+        cache_path=futures_macro_cache_path,
+        enabled=bool(getattr(cfg, "use_futures_macro_factors", False)),
+        auto_build_fn=lambda: build_futures_macro_cache_for_panel(
+            panel_dates=panel["dates"],
+            cache_path=futures_macro_cache_path,
+            futures_daily_csv_path=Path(cfg.futures_daily_csv),
         ),
     )
     if bool(getattr(cfg, "use_event_weighted_loss", False)):

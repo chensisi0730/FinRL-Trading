@@ -61,6 +61,8 @@ def build_1h_cfg(args) -> SFConfig:
     use_dsa_screening = False
     use_sec_events = False
     use_earnings_surprise = False
+    use_us_macro = False
+    use_futures_macro = False
     use_event_loss = False
     event_loss_strength = 1.0
     use_ls_gate = False
@@ -77,6 +79,8 @@ def build_1h_cfg(args) -> SFConfig:
             use_dsa_screening = bool(getattr(sf_env, "use_dsa_screening_factors", False))
             use_sec_events = bool(getattr(sf_env, "use_sec_event_factors", False))
             use_earnings_surprise = bool(getattr(sf_env, "use_earnings_surprise_factors", False))
+            use_us_macro = bool(getattr(sf_env, "use_us_macro_factors", False))
+            use_futures_macro = bool(getattr(sf_env, "use_futures_macro_factors", False))
             use_event_loss = bool(getattr(sf_env, "use_event_weighted_loss", False))
             event_loss_strength = float(getattr(sf_env, "event_loss_strength", 1.0))
             use_ls_gate = bool(getattr(sf_env, "use_long_short_gate", False))
@@ -90,6 +94,8 @@ def build_1h_cfg(args) -> SFConfig:
     cfg.use_dsa_screening_factors = use_dsa_screening
     cfg.use_sec_event_factors = use_sec_events
     cfg.use_earnings_surprise_factors = use_earnings_surprise
+    cfg.use_us_macro_factors = use_us_macro
+    cfg.use_futures_macro_factors = use_futures_macro
     cfg.use_event_weighted_loss = use_event_loss
     cfg.event_loss_strength = event_loss_strength
     cfg.use_long_short_gate = use_ls_gate
@@ -169,6 +175,14 @@ def build_1h_cfg(args) -> SFConfig:
         cfg.use_earnings_surprise_factors = True
     if args.no_earnings_surprise:
         cfg.use_earnings_surprise_factors = False
+    if args.with_us_macro:
+        cfg.use_us_macro_factors = True
+    if args.no_us_macro:
+        cfg.use_us_macro_factors = False
+    if args.with_futures_macro:
+        cfg.use_futures_macro_factors = True
+    if args.no_futures_macro:
+        cfg.use_futures_macro_factors = False
     if args.event_weighted_loss:
         cfg.use_event_weighted_loss = True
     if args.no_event_weighted_loss:
@@ -276,6 +290,26 @@ def main() -> None:
         "--no-earnings-surprise",
         action="store_true",
         help="disable structured Earnings Surprise channels",
+    )
+    ap.add_argument(
+        "--with-us-macro",
+        action="store_true",
+        help="append 13 causal US macro & VIX market-context channels (1h VIX + Shiller CAPE/PE/DivYield + Buffett + GDP)",
+    )
+    ap.add_argument(
+        "--no-us-macro",
+        action="store_true",
+        help="disable US macro & VIX market-context channels",
+    )
+    ap.add_argument(
+        "--with-futures-macro",
+        action="store_true",
+        help="append 16 causal cross-asset futures market-context channels (strictly lagged previous-day close for 1h bars)",
+    )
+    ap.add_argument(
+        "--no-futures-macro",
+        action="store_true",
+        help="disable cross-asset futures market-context channels",
     )
     ap.add_argument(
         "--event-weighted-loss",
@@ -440,6 +474,10 @@ def main() -> None:
             explicit_flags.add("sec_events")
         if args.with_earnings_surprise or args.no_earnings_surprise:
             explicit_flags.add("earnings_surprise")
+        if args.with_us_macro or args.no_us_macro:
+            explicit_flags.add("us_macro")
+        if args.with_futures_macro or args.no_futures_macro:
+            explicit_flags.add("futures_macro")
         if args.conditioning is not None:
             explicit_flags.add("conditioning")
         if args.condition_tokens is not None:
@@ -457,6 +495,8 @@ def main() -> None:
             f"sentiment={cfg.effective_sentiment_mode()} dsa_screening={'on' if cfg.use_dsa_screening_factors else 'off'} "
             f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} "
             f"earnings={'on' if cfg.use_earnings_surprise_factors else 'off'} "
+            f"us_macro={'on' if cfg.use_us_macro_factors else 'off'} "
+            f"futures_macro={'on' if cfg.use_futures_macro_factors else 'off'} "
             f"event_loss={'on(x' + str(cfg.event_loss_strength) + ')' if cfg.use_event_weighted_loss else 'off'} "
             f"ls_gate={'on' if cfg.use_long_short_gate else 'off'} "
             f"cond={cfg.conditioning_mode}(C={panel['cond'].shape[2] if 'cond' in panel else 0}) | "

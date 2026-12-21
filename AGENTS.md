@@ -125,7 +125,7 @@ https://github.com/ZhuLinsen/daily_stock_analysis
 社交情绪（Reddit 散户情绪）：用 Arctic Shift（Reddit 历史归档）拉取 r/wallstreetbets 与 r/stocks 近 5 年帖子按股票代码聚合，只建议用于近 2–3 年微调（Fine-tuning）或风控。
 
 变量命名要用英文全名，容易理解。
-
+rl_portfolio 和 StockFormer 是仓库里两条完全独立、并行的策略路线.
 本地有5090 32G , PRO5000 72G, 4卡H100 80G的三个电脑,
 目前可以训练和微调的策略模型是StockFormer（本项目横截面选股变换器神经网络）,探索使用强化学习的模型来训练.每次回答后需要检查是否需要写入readme_zh.md ,
 代码要规范,功能模块之间耦合要低,

@@ -52,6 +52,22 @@ python3 scripts/run_rl_portfolio.py execute --execute --allow-live --ib-port 400
 
 参数：`--objective log_growth|sharpe|utility`、`--top-k`、`--smooth`、`--cost-bps`、`--epochs`、`--hidden`、`--compile`、`--quick`。
 
+### 个股 20 年日线模式（`--stocks`）
+
+默认用 20 只 ETF（2010 至今）。加 `--stocks` 切换为 **499 只个股 20 年日线**（`data/top500_20y_daily/top500_combined_20y_daily.csv`，2006-12-11 ~ 至今），并叠加 `data/sp500_historical_constituents.csv` 历史成分股过滤（防生存者偏差：股票只能在其真实处于标普 500 期间被选入）。
+
+```bash
+# 个股 20 年日线训练（默认 Top-25、batch 64、输出到 rl_portfolio_stocks/）
+python3 scripts/run_rl_portfolio.py train --stocks --epochs 60 --objective log_growth --smooth 0.3 --top-k 25
+```
+
+- 个股池无 SPY/QQQ：`beta/corr` 基准改用**等权市场收益**；趋势闸门所需的市场状态（SPY/QQQ vs MA200）从 `data/rl_portfolio/prices.parquet` 单独读取（2010 前为 NaN，退化为 risk-off）。
+- `eligible` 掩码（有价格 + 满 252 日历史 + 标普 500 在册）每日传入模型，Top-K 选择时把非 eligible 股票分数置 `-inf`。
+- 个股池 499 只比 ETF 池大 25 倍，`[B×N, H, T]` 中间激活很大，默认 `batch_size=64`（ETF 模式仍 1024）；`--top-k` 默认 25（ETF 模式默认 2）。
+- 输出目录 `src/strategies/output/rl_portfolio_stocks/`（不覆盖 ETF 版 `rl_portfolio/`）。
+
+实测（8 折 2018–2025，扣 10bps）：**CAGR 26.37% / Sharpe 0.80 / MaxDD -43.52%**，对照 SPY 14.17%/-33.72%、QQQ 19.25%/-35.12%、等权个股 10.06%/-23.86%。个股版年化约为 ETF 版（12.41%）两倍，但最大回撤也深约 2.8 倍（个股波动远大于 ETF）。
+
 ## 输出
 
 - `data/rl_portfolio/prices.parquet` — 行情缓存

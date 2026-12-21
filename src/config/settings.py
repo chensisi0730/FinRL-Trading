@@ -131,6 +131,8 @@ class StockFormerSettings(BaseSettings):
     use_dsa_screening_factors: bool = False
     use_sec_event_factors: bool = False
     use_earnings_surprise_factors: bool = False
+    use_us_macro_factors: bool = False
+    use_futures_macro_factors: bool = False
     use_event_weighted_loss: bool = False
     event_loss_strength: float = 1.0
     use_long_short_gate: bool = False

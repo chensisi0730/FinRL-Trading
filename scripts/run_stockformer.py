@@ -74,6 +74,8 @@ def build_cfg(args) -> SFConfig:
             cfg.use_dsa_screening_factors = bool(getattr(sf_env, "use_dsa_screening_factors", False))
             cfg.use_sec_event_factors = bool(getattr(sf_env, "use_sec_event_factors", False))
             cfg.use_earnings_surprise_factors = bool(getattr(sf_env, "use_earnings_surprise_factors", False))
+            cfg.use_us_macro_factors = bool(getattr(sf_env, "use_us_macro_factors", False))
+            cfg.use_futures_macro_factors = bool(getattr(sf_env, "use_futures_macro_factors", False))
             cfg.use_event_weighted_loss = bool(getattr(sf_env, "use_event_weighted_loss", False))
             cfg.event_loss_strength = float(getattr(sf_env, "event_loss_strength", 1.0))
             cfg.use_long_short_gate = bool(getattr(sf_env, "use_long_short_gate", False))
@@ -144,6 +146,14 @@ def build_cfg(args) -> SFConfig:
         cfg.use_earnings_surprise_factors = True
     if args.no_earnings_surprise:
         cfg.use_earnings_surprise_factors = False
+    if args.with_us_macro:
+        cfg.use_us_macro_factors = True
+    if args.no_us_macro:
+        cfg.use_us_macro_factors = False
+    if args.with_futures_macro:
+        cfg.use_futures_macro_factors = True
+    if args.no_futures_macro:
+        cfg.use_futures_macro_factors = False
     if args.event_weighted_loss:
         cfg.use_event_weighted_loss = True
     if args.no_event_weighted_loss:
@@ -328,6 +338,26 @@ def main() -> None:
         help="disable structured Earnings Surprise channels",
     )
     ap.add_argument(
+        "--with-us-macro",
+        action="store_true",
+        help="append 13 causal US macro & VIX market-context channels (VIX, Shiller CAPE/PE/DivYield, Buffett Indicator, GDP)",
+    )
+    ap.add_argument(
+        "--no-us-macro",
+        action="store_true",
+        help="disable US macro & VIX market-context channels",
+    )
+    ap.add_argument(
+        "--with-futures-macro",
+        action="store_true",
+        help="append 16 causal cross-asset futures market-context channels (Treasury rates, commodities, equity index spreads, stock-bond/gold corr)",
+    )
+    ap.add_argument(
+        "--no-futures-macro",
+        action="store_true",
+        help="disable cross-asset futures market-context channels",
+    )
+    ap.add_argument(
         "--event-weighted-loss",
         action="store_true",
         help="enable SEC event-weighted IC + bidirectional ListNet training loss",
@@ -464,6 +494,10 @@ def main() -> None:
             explicit_flags.add("sec_events")
         if args.with_earnings_surprise or args.no_earnings_surprise:
             explicit_flags.add("earnings_surprise")
+        if args.with_us_macro or args.no_us_macro:
+            explicit_flags.add("us_macro")
+        if args.with_futures_macro or args.no_futures_macro:
+            explicit_flags.add("futures_macro")
         if args.conditioning is not None:
             explicit_flags.add("conditioning")
         if args.condition_tokens is not None:
@@ -478,6 +512,8 @@ def main() -> None:
         f"sentiment={cfg.effective_sentiment_mode()} dsa_screening={'on' if cfg.use_dsa_screening_factors else 'off'} "
         f"sec_events={'on' if cfg.use_sec_event_factors else 'off'} "
         f"earnings={'on' if cfg.use_earnings_surprise_factors else 'off'} "
+        f"us_macro={'on' if cfg.use_us_macro_factors else 'off'} "
+        f"futures_macro={'on' if cfg.use_futures_macro_factors else 'off'} "
         f"event_loss={'on(x' + str(cfg.event_loss_strength) + ')' if cfg.use_event_weighted_loss else 'off'} "
         f"ls_gate={'on' if cfg.use_long_short_gate else 'off'} "
         f"cond={cfg.conditioning_mode}(C={panel['cond'].shape[2] if 'cond' in panel else 0}) | "

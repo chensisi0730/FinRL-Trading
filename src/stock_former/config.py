@@ -233,6 +233,11 @@ class SFConfig:
     use_dsa_screening_factors: bool = False  # toggle: True appends 18 DSA multi-strategy screening & quant factors
     use_sec_event_factors: bool = False      # toggle: True appends 8 dedicated SEC EDGAR 8-K/6-K event channels
     use_earnings_surprise_factors: bool = False  # toggle: True appends 8 structured Earnings Surprise (PEAD) channels
+    use_us_macro_factors: bool = False           # toggle: True appends 13 causal US macro & VIX market-context channels
+    us_macro_dir: str = "data/us_macro"
+    vix_hourly_csv: str = "data/vix_20year_hourly/vix_20year_1h.csv"
+    use_futures_macro_factors: bool = False      # toggle: True appends 16 causal cross-asset futures market-context channels
+    futures_daily_csv: str = "data/futures_daily/futures_daily_combined.csv"
 
     # ----------------------------------------------------------------- model
     lookback: int = 64                 # trading days per sample

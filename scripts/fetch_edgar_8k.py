@@ -84,6 +84,32 @@ if str(ROOT) not in sys.path:
 
 import requests  # noqa: E402
 
+# 与仓库其余模块（llm_sentiment / settings）保持一致：启动时加载 .env，
+# 这样 SEC_USER_AGENT 写在 .env 里也能生效（override=False：命令行 export 优先）。
+def _load_env_file(path: Path) -> None:
+    """加载 .env；优先 python-dotenv，缺失时（如系统 python3.10 未装）用极简解析兜底。"""
+    if not path.exists():
+        return
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(path, override=False)
+        return
+    except ImportError:
+        pass
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+_load_env_file(ROOT / ".env")
+
 NY_TZ = ZoneInfo("America/New_York")
 
 # ---------------------------------------------------------------------------
@@ -1075,7 +1101,7 @@ def run_text_backfill(args: argparse.Namespace, out_dir: Path, client: SecClient
                 rate = done / max(time.time() - started, 1e-6)
                 eta = (len(targets) - done) / max(rate, 1e-6)
                 print(
-                    f"[text] {done}/{len(targets)} | 命中 {hits} | {done / 60:.2f} 条/分 | "
+                    f"[text] {done}/{len(targets)} | 命中 {hits} | {rate * 60:.1f} 条/分 | "
                     f"剩余约 {eta / 60:.0f} 分钟 | 请求 {client.stats['requests']}",
                     flush=True,
                 )

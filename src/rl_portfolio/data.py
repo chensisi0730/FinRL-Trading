@@ -11,7 +11,7 @@ import json
 import socket
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -185,8 +185,15 @@ def _rsi(close: pd.Series, n: int = 14) -> pd.Series:
     return 100.0 - 100.0 / (1.0 + rs)
 
 
-def build_features(close: pd.DataFrame, volume: pd.DataFrame):
-    """Return (per-asset features [D,N,K], market-state features [D,M])."""
+def build_features(close: pd.DataFrame, volume: pd.DataFrame,
+                   spy_close: Optional[pd.Series] = None,
+                   qqq_close: Optional[pd.Series] = None):
+    """Return (per-asset features [D,N,K], market-state features [D,M]).
+
+    In "stocks" mode the pool has no SPY/QQQ; pass external spy_close/qqq_close
+    (reindexed to the same calendar) as the market/gate anchors, and the beta/corr
+    benchmark falls back to the equal-weight market return.
+    """
     rets = close.pct_change().fillna(0.0)
     spy_ret = rets["SPY"] if "SPY" in rets else rets.mean(axis=1)
     n = len(close)
@@ -246,9 +253,11 @@ def build_features(close: pd.DataFrame, volume: pd.DataFrame):
                                     posinf=0.0, neginf=0.0)
 
     # market-state features (absolute, not cross-sectional): used by the exposure gate
-    spy = close["SPY"]
-    qqq = close["QQQ"] if "QQQ" in close else spy
-    spy_ret = rets["SPY"]
+    spy = close["SPY"] if "SPY" in close else spy_close
+    if spy is None:
+        spy = close.mean(axis=1)   # fallback: equal-weight price index
+    qqq = close["QQQ"] if "QQQ" in close else (qqq_close if qqq_close is not None else spy)
+    spy_ret = rets["SPY"] if "SPY" in rets else spy.pct_change()
     market = np.column_stack([
         spy / spy.rolling(200, min_periods=50).mean() - 1.0,
         qqq / qqq.rolling(200, min_periods=50).mean() - 1.0,
@@ -261,13 +270,92 @@ def build_features(close: pd.DataFrame, volume: pd.DataFrame):
     return feats.astype(np.float32), market.astype(np.float32)
 
 
+def _norm_ticker(t: str) -> str:
+    return str(t).upper().replace("-", ".").replace("/", ".")
+
+
+def _stock_membership(cfg: RLConfig, dates: pd.DatetimeIndex, tickers: List[str]) -> np.ndarray:
+    """Return [D, N] bool: True if a ticker was an S&P 500 member on that date (ffill)."""
+    m = pd.read_csv(cfg.membership_csv)
+    m["date"] = pd.to_datetime(m["date"])
+    m = m.sort_values("date")
+    col = {_norm_ticker(t): j for j, t in enumerate(tickers)}
+    rows = np.zeros((len(m), len(tickers)), dtype=bool)
+    for i, s in enumerate(m["tickers"].astype(str)):
+        for t in s.split(","):
+            j = col.get(_norm_ticker(t))
+            if j is not None:
+                rows[i, j] = True
+    mem = pd.DataFrame(rows, index=m["date"]).reindex(dates, method="ffill").fillna(False)
+    return mem.to_numpy(dtype=bool)
+
+
+def load_stock_prices(cfg: RLConfig):
+    """Load the 20-year daily individual-stock panel and apply membership filter.
+
+    Returns (close, volume, eligible): close/volume are wide DataFrames with
+    non-member dates masked to NaN; eligible is the [D, N] bool mask (priced +
+    enough history + S&P 500 member). Survivorship bias is controlled because a
+    stock can only be selected while it was actually in the index.
+    """
+    raw = pd.read_csv(cfg.raw_csv, usecols=["date", "ticker", "adj_close", "volume"], parse_dates=["date"])
+    raw["ticker"] = raw["ticker"].map(_norm_ticker)
+    raw = raw.drop_duplicates(["date", "ticker"])
+    close = raw.pivot(index="date", columns="ticker", values="adj_close").sort_index()
+    volume = raw.pivot(index="date", columns="ticker", values="volume").sort_index()
+
+    # trading calendar: days where a meaningful fraction of names traded
+    keep = close.notna().sum(axis=1) >= max(50, int(0.3 * close.notna().sum(axis=1).max()))
+    close = close[keep]
+    volume = volume.reindex(close.index)
+
+    tickers = list(close.columns)
+    dates = close.index
+    mem = _stock_membership(cfg, dates, tickers) if cfg.use_membership else np.ones((len(dates), len(tickers)), dtype=bool)
+
+    history = close.notna().cumsum() >= cfg.min_history
+    eligible = close.notna().to_numpy() & history.to_numpy() & mem
+    close = close.where(mem)
+    volume = volume.where(mem)
+    return close, volume, eligible
+
+
+def load_market_benchmark(cfg: RLConfig):
+    """Read SPY/QQQ adj_close series (from the cached ETF parquet) as gate anchors."""
+    path = Path(cfg.data_dir) / "prices.parquet"
+    if not path.exists():
+        return None, None
+    df = pd.read_parquet(path)
+    close = df.pivot(index="date", columns="ticker", values="adj_close").sort_index()
+    spy = close["SPY"] if "SPY" in close else None
+    qqq = close["QQQ"] if "QQQ" in close else None
+    return spy, qqq
+
+
 def prepare(cfg: RLConfig):
-    """Load cached prices and build features/returns/market state."""
+    """Load prices and build features/returns/market state.
+
+    Returns (feats, market, rets, dates, tickers, eligible); eligible is None in
+    ETF mode, a [D, N] bool mask in "stocks" mode (priced + enough history + member).
+    """
+    if cfg.universe_mode == "stocks":
+        close, volume, eligible = load_stock_prices(cfg)
+        spy_close, qqq_close = load_market_benchmark(cfg)
+        # align market anchors onto the stock calendar (stocks start 2006-12, ETF parquet 2010)
+        if spy_close is not None:
+            spy_close = spy_close.reindex(close.index)
+        if qqq_close is not None:
+            qqq_close = qqq_close.reindex(close.index)
+        feats, market = build_features(close, volume, spy_close, qqq_close)
+        rets = close.pct_change().fillna(0.0).to_numpy(dtype=np.float32)
+        dates = close.index.to_numpy()
+        return feats, market, rets, dates, list(close.columns), eligible
+
     close, volume = load_prices(cfg)
     feats, market = build_features(close, volume)
     rets = close.pct_change().fillna(0.0).to_numpy(dtype=np.float32)
     dates = close.index.to_numpy()
-    return feats, market, rets, dates, list(close.columns)
+    return feats, market, rets, dates, list(close.columns), None
 
 
 def ensure_data(cfg: RLConfig, proxies) -> None:

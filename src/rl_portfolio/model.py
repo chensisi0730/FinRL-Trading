@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -77,7 +78,8 @@ class PortfolioNet(nn.Module):
             self.gate[-1].weight.mul_(0.1)   # start close to the trend rule
             self.gate[-1].bias.fill_(1.0)
 
-    def forward(self, x: torch.Tensor, market: torch.Tensor):
+    def forward(self, x: torch.Tensor, market: torch.Tensor,
+                eligible: Optional[torch.Tensor] = None):
         b, t, n, k = x.shape
         h = x.permute(0, 2, 3, 1).reshape(b * n, k, t)   # [B*N, K, T]
         h = self.inp(h)
@@ -104,9 +106,12 @@ class PortfolioNet(nn.Module):
 
         # sparse top-k allocation (momentum concentration), softmax over kept names
         masked = scores
+        # exclude non-eligible names (not priced / too short history / not an index member)
+        if eligible is not None:
+            masked = torch.where(eligible.bool(), masked, torch.full_like(masked, -1e9))
         if self.top_k and 0 < self.top_k < n:
-            kth = torch.topk(scores, self.top_k, dim=1).values[:, -1:]
-            masked = torch.where(scores >= kth, scores, torch.full_like(scores, -1e9))
+            kth = torch.topk(masked, self.top_k, dim=1).values[:, -1:]
+            masked = torch.where(masked >= kth, masked, torch.full_like(masked, -1e9))
         w_assets = F.softmax(masked / max(self.temp, 1e-3), dim=1) * gate
         weights = torch.cat([w_assets, 1.0 - gate], dim=1)    # [B, N+1]
         return weights, scores
