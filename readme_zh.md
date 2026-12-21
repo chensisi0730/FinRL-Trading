@@ -291,22 +291,30 @@ $PY scripts/ib_futures_trade.py close --symbol MES --execute
      3. **探针运行会覆盖产物**：早期版本的 `--tickers AAPL` 冒烟测试把 `run_summary.json` 和 `ticker_cik_map.csv` 刷成了单只股票版本（看起来像"只抓到 59 条"）。现在映射表**只增不覆盖**、探针运行写 `run_summary_probe.json`，且能自动从 `edgar_8k_filings.csv` 回收映射缓存。
    - **断点友好**：`ticker_cik_map.csv` 作为下次运行的缓存复用（兜底解析 258 个退市代码约 8 分钟，复用后秒过）；`refresh_raw_content` 保证重复运行只在拿到更长正文时覆盖，不会把已抓正文清空。
 
-8. **灌入 FNSPID 历史金融新闻并用 `.env` 本地大模型批量打分（`scripts/import_news_archive.py` + `scripts/score_fnspid_news.py`）**
+8. **灌入 FNSPID 历史金融新闻、去重并用 `.env` 本地大模型错峰批量打分（`scripts/import_news_archive.py` + `scripts/dedupe_news_cache.py` + `scripts/score_fnspid_news.py`）**
    ```bash
-   # ① 全量灌入 22 GB FNSPID 归档（不按现有 499 股过滤、不截断每日条数、不去重，支持未来扩至 1000+ 股票池，约 14 分钟）
+   # ① 全量灌入 22 GB FNSPID 归档（不按现有 499 股过滤、不截断每日条数，支持未来扩至 1000+ 股票池，约 14 分钟）
    /home/css/miniconda3/bin/python3 -u scripts/import_news_archive.py \
        --universe all --max-per-ticker-day 0 --no-dedupe --start 1999-01-01
 
-   # ② 调用 .env 中本地 OpenAI 兼容模型（自动绕过局域网代理、紧凑 JSON、按最新年份倒序、断点续跑）批量打分
-   nohup /home/css/miniconda3/bin/python3 -u scripts/score_fnspid_news.py \
-       --source fnspid --batch-size 24 --llm-workers 4 --rebuild-features \
-       >logs/fnspid_llm_score_all.log 2>&1 &
+   # ② 如曾多次用不同哈希模式重复灌库，可一键按 (source, ticker, effective_date, title) 安全去重（100% 保留已打分记录）
+   /home/css/miniconda3/bin/python3 -u scripts/dedupe_news_cache.py --source fnspid
+
+   # ③ 错峰串行打分（切忌同时启动多个打分进程抢占同一本地模型服务导致超时降速）：
+   #    先收尾高信噪比 SEC EDGAR 8-K/6-K，再自动接力 FNSPID 499 股核心训练面板（每日每只股票优先打摘要最长的 2 条）
+   nohup bash -c '
+     /home/css/miniconda3/bin/python3 -u scripts/score_edgar_text.py \
+       --batch-size 16 --llm-workers 2 --rebuild-features && \
+     /home/css/miniconda3/bin/python3 -u scripts/score_fnspid_news.py \
+       --source fnspid --universe panel --max-per-ticker-day 2 \
+       --batch-size 20 --llm-workers 2 --rebuild-features
+   ' >logs/news_llm_pipeline.log 2>&1 &
 
    # 随时按已打完的部分年份先重建 news_features.npz 用于训练（不中断后台打分）
    /home/css/miniconda3/bin/python3 scripts/build_news_sentiment_features.py --skip-fetch --skip-score --merge-panel
    ```
-   - **全量灌库实测（2026-12-21）**：扫描 `nasdaq_exteral_data.csv` 共 `15,549,299` 行，保留全部带股票代码的 `5,744,532` 行（覆盖 **`8,540` 只美股代码**，`2007-01-03 ~ 2024-01-09`），全量无截断无去重入库 `5,730,786` 条（`source='fnspid'`，自带 `Lsa_summary` 摘要）。
-   - **本地模型加速与避坑**：`src/stock_former/llm_sentiment.py` 已针对私网/局域网 `OPENAI_BASE_URL` 自动关闭系统代理（避免 `HTTP_PROXY` 引发 `502 Bad Gateway`），并新增 `--compact` 紧凑 JSON 批量打分与分页有界并发；实测 `.env` 本地 `deepseek-v4.1-flash` 在 `batch=24, workers=4` 下吞吐由 `0.57 art/s` 提升至 **`~1.2–1.3 art/s`**（约 `4,300+ 条/小时`），按 `effective_date DESC` 倒序落盘。
+   - **全量灌库与去重实测（2026-12-21）**：扫描 `nasdaq_exteral_data.csv` 共 `15,549,299` 行，覆盖 **`8,540` 只美股代码**（`2007-01-03 ~ 2024-01-09`）；经 `scripts/dedupe_news_cache.py`（耗时 `32.1s`）清理历史两次不同哈希模式导入产生的 `962,675` 条重复行后，保留唯一 FNSPID 新闻 **`5,542,759` 条**（全部已打分记录零丢失）。其中当前 499 股训练面板覆盖 `1,255,271` 条唯一新闻，按 `--universe panel --max-per-ticker-day 2` 优先打分需处理 **`778,214` 条**（较全量 650 万条减少 **88%**，且剩余原始新闻均完整保留在 SQLite 供后续随时扩容补打）。
+   - **本地模型加速与避坑**：`src/stock_former/llm_sentiment.py` 已针对私网/局域网 `OPENAI_BASE_URL` 自动关闭系统代理（避免 `HTTP_PROXY` 引发 `502 Bad Gateway`），修复了模型输出重复 JSON 代码块及紧凑模式布尔字符串解析边界；实测 `.env` 本地 `deepseek-v4.1-flash` 在独占端点 + 紧凑 JSON（`batch=16, workers=2`）下吞吐稳定在 **`~1.20–1.21 art/s`**（约 `4,320 条/小时`，零超时），**切忌同时并发多个打分任务抢占同一端点**（双任务并发会导致频繁 120s 读超时、单任务吞吐腰斩至 `0.4–0.6 art/s`）。
 
 ---
 

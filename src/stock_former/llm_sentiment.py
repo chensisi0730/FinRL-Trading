@@ -358,6 +358,36 @@ class NewsSentimentCache:
             conn.commit()
         return len(payload)
 
+    def _build_scope_where(
+        self,
+        tickers: Optional[Sequence[str]] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        source: Optional[str] = None,
+        only_unscored: bool = True,
+    ) -> Tuple[str, List[Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if only_unscored:
+            clauses.append("sentiment_score IS NULL")
+        if source:
+            clauses.append("source = ?")
+            params.append(source)
+        if tickers:
+            normed = sorted({norm_ticker(t) for t in tickers if norm_ticker(t)})
+            if normed:
+                placeholders = ",".join("?" for _ in normed)
+                clauses.append(f"ticker IN ({placeholders})")
+                params.extend(normed)
+        if start_date:
+            clauses.append("effective_date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("effective_date <= ?")
+            params.append(end_date)
+        where_sql = " AND ".join(clauses) if clauses else "1=1"
+        return where_sql, params
+
     def get_unscored(
         self,
         tickers: Optional[Sequence[str]] = None,
@@ -365,32 +395,54 @@ class NewsSentimentCache:
         end_date: Optional[str] = None,
         limit: Optional[int] = None,
         source: Optional[str] = None,
+        max_per_ticker_day: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        clauses = ["sentiment_score IS NULL"]
-        params: List[Any] = []
-        if source:
-            clauses.append("source = ?")
-            params.append(source)
-        if tickers:
-            normed = [norm_ticker(t) for t in tickers]
-            placeholders = ",".join("?" for _ in normed)
-            clauses.append(f"ticker IN ({placeholders})")
-            params.extend(normed)
-        if start_date:
-            clauses.append("effective_date >= ?")
-            params.append(start_date)
-        if end_date:
-            clauses.append("effective_date <= ?")
-            params.append(end_date)
-        where_sql = " AND ".join(clauses)
+        daily_cap = int(max_per_ticker_day or 0)
         lim_sql = f" LIMIT {int(limit)}" if limit else ""
-        sql = f"""
-            SELECT article_id, ticker, published_utc, effective_date, publisher, title, summary
-              FROM articles
-             WHERE {where_sql}
-             ORDER BY effective_date DESC
-             {lim_sql}
-        """
+        if daily_cap > 0:
+            base_where_sql, params = self._build_scope_where(
+                tickers=tickers,
+                start_date=start_date,
+                end_date=end_date,
+                source=source,
+                only_unscored=False,
+            )
+            sql = f"""
+                WITH scoped_articles AS (
+                    SELECT article_id, ticker, published_utc, effective_date, publisher, title, summary,
+                           sentiment_score,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY ticker, effective_date
+                               ORDER BY CASE WHEN sentiment_score IS NOT NULL THEN 0 ELSE 1 END,
+                                        LENGTH(COALESCE(summary, '')) DESC,
+                                        rowid ASC
+                           ) AS daily_slot_rank
+                      FROM articles
+                     WHERE {base_where_sql}
+                )
+                SELECT article_id, ticker, published_utc, effective_date, publisher, title, summary
+                  FROM scoped_articles
+                 WHERE sentiment_score IS NULL
+                   AND daily_slot_rank <= ?
+                 ORDER BY effective_date DESC, ticker ASC, daily_slot_rank ASC
+                 {lim_sql}
+            """
+            params.append(daily_cap)
+        else:
+            where_sql, params = self._build_scope_where(
+                tickers=tickers,
+                start_date=start_date,
+                end_date=end_date,
+                source=source,
+                only_unscored=True,
+            )
+            sql = f"""
+                SELECT article_id, ticker, published_utc, effective_date, publisher, title, summary
+                  FROM articles
+                 WHERE {where_sql}
+                 ORDER BY effective_date DESC
+                 {lim_sql}
+            """
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -401,26 +453,46 @@ class NewsSentimentCache:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         source: Optional[str] = None,
+        max_per_ticker_day: Optional[int] = None,
     ) -> int:
-        clauses = ["sentiment_score IS NULL"]
-        params: List[Any] = []
-        if source:
-            clauses.append("source = ?")
-            params.append(source)
-        if tickers:
-            normed = [norm_ticker(t) for t in tickers]
-            placeholders = ",".join("?" for _ in normed)
-            clauses.append(f"ticker IN ({placeholders})")
-            params.extend(normed)
-        if start_date:
-            clauses.append("effective_date >= ?")
-            params.append(start_date)
-        if end_date:
-            clauses.append("effective_date <= ?")
-            params.append(end_date)
-        where_sql = " AND ".join(clauses)
+        daily_cap = int(max_per_ticker_day or 0)
+        if daily_cap > 0:
+            base_where_sql, params = self._build_scope_where(
+                tickers=tickers,
+                start_date=start_date,
+                end_date=end_date,
+                source=source,
+                only_unscored=False,
+            )
+            sql = f"""
+                WITH scoped_articles AS (
+                    SELECT sentiment_score,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY ticker, effective_date
+                               ORDER BY CASE WHEN sentiment_score IS NOT NULL THEN 0 ELSE 1 END,
+                                        LENGTH(COALESCE(summary, '')) DESC,
+                                        rowid ASC
+                           ) AS daily_slot_rank
+                      FROM articles
+                     WHERE {base_where_sql}
+                )
+                SELECT COUNT(*)
+                  FROM scoped_articles
+                 WHERE sentiment_score IS NULL
+                   AND daily_slot_rank <= ?
+            """
+            params.append(daily_cap)
+        else:
+            where_sql, params = self._build_scope_where(
+                tickers=tickers,
+                start_date=start_date,
+                end_date=end_date,
+                source=source,
+                only_unscored=True,
+            )
+            sql = f"SELECT COUNT(*) FROM articles WHERE {where_sql}"
         with self._connect() as conn:
-            row = conn.execute(f"SELECT COUNT(*) FROM articles WHERE {where_sql}", params).fetchone()
+            row = conn.execute(sql, params).fetchone()
             return int(row[0]) if row else 0
 
     def load_scored_df(
@@ -696,7 +768,7 @@ class NewsCollector:
 
 
 def _extract_json_payload(text: str) -> Any:
-    """Robustly parse JSON object or array from LLM output."""
+    """Robustly parse the first valid JSON array or object from LLM output."""
     if not text:
         return None
     cleaned = text.strip()
@@ -707,7 +779,22 @@ def _extract_json_payload(text: str) -> Any:
         return json.loads(cleaned)
     except json.JSONDecodeError:
         pass
-    # Find outermost [...] or {...}
+
+    # Use raw_decode to tolerate duplicated JSON blocks or trailing markdown commentary
+    decoder = json.JSONDecoder()
+    for open_ch in ("[", "{"):
+        search_pos = 0
+        while True:
+            idx = cleaned.find(open_ch, search_pos)
+            if idx == -1:
+                break
+            try:
+                parsed_obj, _ = decoder.raw_decode(cleaned, idx)
+                return parsed_obj
+            except json.JSONDecodeError:
+                search_pos = idx + 1
+
+    # Fallback: outermost [...] or {...}
     for open_ch, close_ch in (("[", "]"), ("{", "}")):
         i = cleaned.find(open_ch)
         j = cleaned.rfind(close_ch)
@@ -872,6 +959,7 @@ class QwenSentimentClient:
         limit: Optional[int] = None,
         source: Optional[str] = None,
         page_size: int = 4000,
+        max_per_ticker_day: Optional[int] = None,
     ) -> int:
         """Stream-batch score unscored articles in SQLite with bounded memory and immediate persistence."""
         total_pending = cache.count_unscored(
@@ -879,6 +967,7 @@ class QwenSentimentClient:
             start_date=start_date,
             end_date=end_date,
             source=source,
+            max_per_ticker_day=max_per_ticker_day,
         )
         if limit is not None:
             total_pending = min(total_pending, int(limit))
@@ -903,6 +992,7 @@ class QwenSentimentClient:
                     end_date=end_date,
                     limit=fetch_n,
                     source=source,
+                    max_per_ticker_day=max_per_ticker_day,
                 )
                 rows = [r for r in rows if r["article_id"] not in failed_ids]
                 if not rows:
