@@ -455,6 +455,24 @@ def load_panel(cfg: SFConfig, rebuild: bool = False) -> Dict[str, np.ndarray]:
             futures_daily_csv_path=Path(cfg.futures_daily_csv),
         ),
     )
+    from .macro_regime_weighting import (
+        MacroRegimeWeightConfig,
+        apply_vix_buffett_feature_emphasis,
+        build_macro_regime_date_weights,
+    )
+
+    macro_weight_cfg = MacroRegimeWeightConfig(
+        vix_feature_weight=float(getattr(cfg, "vix_feature_weight", 1.0)),
+        buffett_feature_weight=float(getattr(cfg, "buffett_feature_weight", 1.0)),
+        use_macro_regime_loss_weights=bool(getattr(cfg, "use_macro_regime_loss_weights", False)),
+        vix_loss_weight=float(getattr(cfg, "vix_loss_weight", 0.0)),
+        buffett_loss_weight=float(getattr(cfg, "buffett_loss_weight", 0.0)),
+        macro_loss_max_weight=float(getattr(cfg, "macro_loss_max_weight", 3.5)),
+    )
+    macro_date_weights = build_macro_regime_date_weights(panel=panel, weight_config=macro_weight_cfg)
+    if macro_date_weights is not None:
+        panel["macro_regime_weights"] = macro_date_weights
+    panel = apply_vix_buffett_feature_emphasis(panel=panel, weight_config=macro_weight_cfg)
     if bool(getattr(cfg, "use_event_weighted_loss", False)):
         from .event_weighted_loss import EventLossWeightConfig, build_event_loss_weight_matrix
 

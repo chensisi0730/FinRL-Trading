@@ -255,6 +255,17 @@ def compute_event_weighted_listnet(
     return (1.0 - clamped_bottom_ratio) * top_tail_loss + clamped_bottom_ratio * bottom_tail_loss
 
 
+def _weighted_batch_mean(
+    per_date_values: torch.Tensor,
+    date_weights: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Compute batch mean over timestamps, optionally weighted by causal macro-regime date weights."""
+    if date_weights is None:
+        return per_date_values.mean()
+    safe_weights = date_weights.float().clamp(min=0.0)
+    return (per_date_values * safe_weights).sum() / safe_weights.sum().clamp(min=1e-6)
+
+
 def compute_stockformer_training_loss(
     main_scores: torch.Tensor,
     aux_scores: torch.Tensor,
@@ -267,30 +278,34 @@ def compute_stockformer_training_loss(
     num_stocks: int,
     event_weights: Optional[torch.Tensor] = None,
     bottom_tail_ratio: float = 0.30,
+    date_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Unified StockFormer multi-objective loss shared by single-GPU, DataParallel, and FSDP trainers."""
-    main_ic_loss = -compute_weighted_masked_ic(
+    main_ic_per_date = -compute_weighted_masked_ic(
         predicted_scores=main_scores,
         target_returns=main_targets,
         valid_mask=main_mask,
         sample_weights=event_weights,
-    ).mean()
+    )
+    main_ic_loss = _weighted_batch_mean(main_ic_per_date, date_weights)
 
-    listnet_loss = compute_event_weighted_listnet(
+    listnet_per_date = compute_event_weighted_listnet(
         predicted_scores=main_scores,
         target_returns=main_targets,
         valid_mask=main_mask,
         sample_weights=event_weights,
         temperature=2.0,
         bottom_tail_ratio=bottom_tail_ratio if event_weights is not None else 0.0,
-    ).mean() / math.log(max(int(num_stocks), 2))
+    ) / math.log(max(int(num_stocks), 2))
+    listnet_loss = _weighted_batch_mean(listnet_per_date, date_weights)
 
-    aux_ic_loss = -compute_weighted_masked_ic(
+    aux_ic_per_date = -compute_weighted_masked_ic(
         predicted_scores=aux_scores,
         target_returns=aux_targets,
         valid_mask=aux_mask,
         sample_weights=event_weights,
-    ).mean()
+    )
+    aux_ic_loss = _weighted_batch_mean(aux_ic_per_date, date_weights)
 
     return main_ic_loss + float(listnet_weight) * listnet_loss + float(aux_weight) * aux_ic_loss
 

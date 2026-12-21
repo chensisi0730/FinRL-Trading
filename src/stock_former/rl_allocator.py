@@ -73,6 +73,10 @@ class RLAllocatorConfig:
     turnover_penalty: float = 0.15
     cash_opportunity_penalty: float = 0.0
 
+    # VIX & Buffett Indicator state feature emphasis (applied AFTER causal z-score)
+    vix_feature_weight: float = 1.0
+    buffett_feature_weight: float = 1.0
+
     # Runtime
     device: str = "cuda"
 
@@ -246,6 +250,15 @@ def build_rebalance_episode_data(
 
     full_market_raw = panel["market"].astype(np.float64)
     full_market_z = _causal_expanding_zscore(full_market_raw, min_periods=max(20, 20 * bars_per_day))
+    if abs(config.vix_feature_weight - 1.0) > 1e-6 or abs(config.buffett_feature_weight - 1.0) > 1e-6:
+        from .macro_regime_weighting import BUFFETT_CHANNEL_NAMES, VIX_CHANNEL_NAMES
+
+        market_names = [str(name) for name in panel.get("market_names", [])]
+        for idx, ch_name in enumerate(market_names):
+            if ch_name in VIX_CHANNEL_NAMES:
+                full_market_z[:, idx] = np.clip(full_market_z[:, idx] * float(config.vix_feature_weight), -8.0, 8.0)
+            elif ch_name in BUFFETT_CHANNEL_NAMES:
+                full_market_z[:, idx] = np.clip(full_market_z[:, idx] * float(config.buffett_feature_weight), -8.0, 8.0)
     aligned_market_z = full_market_z[valid_score_indices]
 
     # Benchmark next-bar returns aligned with ret_next

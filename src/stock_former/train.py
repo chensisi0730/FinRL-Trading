@@ -237,6 +237,12 @@ class GPUPanel:
             if raw_event_weights is not None
             else None
         )
+        raw_date_weights = panel.get("macro_regime_weights")
+        self.date_weights: Optional[torch.Tensor] = (
+            torch.from_numpy(raw_date_weights.astype(np.float32, copy=False)).to(device)
+            if raw_date_weights is not None
+            else None
+        )
         raw_cond = panel.get("cond")
         self.cond: Optional[torch.Tensor] = (
             torch.from_numpy(raw_cond).to(device=device, dtype=feat_dtype)
@@ -362,6 +368,11 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
                     if (getattr(cfg, "use_event_weighted_loss", False) and gp.event_weights is not None)
                     else None
                 )
+                batch_date_weights = (
+                    gp.date_weights[t]
+                    if (getattr(cfg, "use_macro_regime_loss_weights", False) and gp.date_weights is not None)
+                    else None
+                )
                 loss = compute_stockformer_training_loss(
                     main_scores=s.float(),
                     aux_scores=a.float(),
@@ -374,6 +385,7 @@ def train_one(cfg: SFConfig, gp: GPUPanel, train_idx: np.ndarray, val_idx: np.nd
                     num_stocks=gp.N,
                     event_weights=batch_event_weights,
                     bottom_tail_ratio=float(getattr(cfg, "event_loss_bottom_tail_ratio", 0.30)),
+                    date_weights=batch_date_weights,
                 ) / accum
                 loss.backward()
                 loss_sum += loss.detach()
@@ -742,6 +754,10 @@ def sync_cfg_from_checkpoint(cfg: SFConfig, explicit_flags: Optional[set[str]] =
         cfg.use_us_macro_factors = bool(c["use_us_macro_factors"])
     if "futures_macro" not in explicit and "use_futures_macro_factors" in c:
         cfg.use_futures_macro_factors = bool(c["use_futures_macro_factors"])
+    if "vix_feature_weight" not in explicit and "vix_feature_weight" in c:
+        cfg.vix_feature_weight = float(c["vix_feature_weight"])
+    if "buffett_feature_weight" not in explicit and "buffett_feature_weight" in c:
+        cfg.buffett_feature_weight = float(c["buffett_feature_weight"])
     if "conditioning" not in explicit:
         cfg.conditioning_mode = str(st.get("conditioning_mode", c.get("conditioning_mode", cfg.conditioning_mode)))
     if "condition_tokens" not in explicit and "condition_tokens" in c:

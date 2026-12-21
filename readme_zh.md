@@ -291,6 +291,23 @@ $PY scripts/ib_futures_trade.py close --symbol MES --execute
      3. **探针运行会覆盖产物**：早期版本的 `--tickers AAPL` 冒烟测试把 `run_summary.json` 和 `ticker_cik_map.csv` 刷成了单只股票版本（看起来像"只抓到 59 条"）。现在映射表**只增不覆盖**、探针运行写 `run_summary_probe.json`，且能自动从 `edgar_8k_filings.csv` 回收映射缓存。
    - **断点友好**：`ticker_cik_map.csv` 作为下次运行的缓存复用（兜底解析 258 个退市代码约 8 分钟，复用后秒过）；`refresh_raw_content` 保证重复运行只在拿到更长正文时覆盖，不会把已抓正文清空。
 
+8. **灌入 FNSPID 历史金融新闻并用 `.env` 本地大模型批量打分（`scripts/import_news_archive.py` + `scripts/score_fnspid_news.py`）**
+   ```bash
+   # ① 全量灌入 22 GB FNSPID 归档（不按现有 499 股过滤、不截断每日条数、不去重，支持未来扩至 1000+ 股票池，约 14 分钟）
+   /home/css/miniconda3/bin/python3 -u scripts/import_news_archive.py \
+       --universe all --max-per-ticker-day 0 --no-dedupe --start 1999-01-01
+
+   # ② 调用 .env 中本地 OpenAI 兼容模型（自动绕过局域网代理、紧凑 JSON、按最新年份倒序、断点续跑）批量打分
+   nohup /home/css/miniconda3/bin/python3 -u scripts/score_fnspid_news.py \
+       --source fnspid --batch-size 24 --llm-workers 4 --rebuild-features \
+       >logs/fnspid_llm_score_all.log 2>&1 &
+
+   # 随时按已打完的部分年份先重建 news_features.npz 用于训练（不中断后台打分）
+   /home/css/miniconda3/bin/python3 scripts/build_news_sentiment_features.py --skip-fetch --skip-score --merge-panel
+   ```
+   - **全量灌库实测（2026-12-21）**：扫描 `nasdaq_exteral_data.csv` 共 `15,549,299` 行，保留全部带股票代码的 `5,744,532` 行（覆盖 **`8,540` 只美股代码**，`2007-01-03 ~ 2024-01-09`），全量无截断无去重入库 `5,730,786` 条（`source='fnspid'`，自带 `Lsa_summary` 摘要）。
+   - **本地模型加速与避坑**：`src/stock_former/llm_sentiment.py` 已针对私网/局域网 `OPENAI_BASE_URL` 自动关闭系统代理（避免 `HTTP_PROXY` 引发 `502 Bad Gateway`），并新增 `--compact` 紧凑 JSON 批量打分与分页有界并发；实测 `.env` 本地 `deepseek-v4.1-flash` 在 `batch=24, workers=4` 下吞吐由 `0.57 art/s` 提升至 **`~1.2–1.3 art/s`**（约 `4,300+ 条/小时`），按 `effective_date DESC` 倒序落盘。
+
 ---
 
 ## 四、目录结构与安全机制说明
@@ -538,8 +555,18 @@ $PY scripts/run_stockformer.py all \
 - **Shiller 标普 500 估值周期（4 条，月频，强制顺延 `+35` 天发布滞后）**：`macro_shiller_cape_log`、`macro_sp500_pe_log`、`macro_sp500_dividend_yield`、`macro_shiller_cape_yoy`。
 - **美国宏观基本面（3 条，World Bank 年频，强制顺延 `+90` 天发布滞后）**：`macro_buffett_ratio_log`（巴菲特指数对数）、`macro_us_gdp_yoy_growth`（名义 GDP 同比增速）、`macro_buffett_ratio_delta`（巴菲特指数年度变化）。
 - **标准化与防未来函数**：全部 13 条通道均采用严格因果的**扩展窗口（Expanding Window）标准化**并裁剪至 `[-5, 5]`，分别缓存于 `data/stock_former/us_macro_features.npz` 与 `data/stock_former_1h/us_macro_features_1h.npz`。
+- **提高 VIX 与巴菲特指数训练权重（`src/stock_former/macro_regime_weighting.py`）**：默认 13~38 条宏观通道等权输入、且损失函数对平静日与高危日等权平均，容易稀释低频估值指标。新增严格因果的双层加权机制（支持日线 `1d`、小时线 `1h`、单卡/DataParallel/FSDP 及 PPO 强化学习分配器，默认关闭保持基线等价）：
+  1. **特征通道增益**：`--vix-feature-weight`（缩放 6 条 VIX 通道）与 `--buffett-feature-weight`（缩放 2 条巴菲特指数通道），仅内存生效不改写磁盘缓存，推理 `signal` 时自动从 `final_model.pt` 同步还原；
+  2. **宏观状态日期损失加权**：`--vix-loss-weight` 与 `--buffett-loss-weight`（硬封顶 `--macro-loss-max-weight`，均值归一化为 `1.0`），对高 VIX 恐慌/脉冲日与巴菲特指数极端估值/年度拐点日提高反向传播梯度权重（平静日 ~0.71–0.88，压力日 1.40–2.47）；
+  3. **一键预设开关**：传 `--boost-vix-buffett` 等价于 `--with-us-macro --vix-feature-weight 2.0 --buffett-feature-weight 2.5 --vix-loss-weight 1.0 --buffett-loss-weight 1.0`。
 
 ```bash
+# 日线（1d）提高 VIX 与巴菲特指数训练权重（F=58, M=22, 30% 做空上限 + 事件排雷 + 混合条件注入）
+$PY scripts/run_stockformer.py all --hw 5090 \
+    --sentiment dsa --with-dsa-screening --with-sec-events --with-earnings-surprise \
+    --boost-vix-buffett --event-weighted-loss --conditioning hybrid --short-ratio 0.30 --long-short-gate \
+    --batch-dates 48 --compile --out-dir src/strategies/output/runs/20261221_vix_buffett_boosted
+
 # 日线（1d）叠加美国宏观与 VIX 市场状态特征全流程训练（F=58, M=22, cond=hybrid(C=16) + 30% 做空上限）
 $PY scripts/run_stockformer.py all --hw 5090 \
     --sentiment dsa --with-dsa-screening --with-sec-events --with-earnings-surprise --with-us-macro \
@@ -556,6 +583,8 @@ $PY scripts/run_stockformer_1h.py all --hw 5090 --compile --checkpointing \
 ```
 
 > 2026-12-16 RTX 5090 日线（`1d`）实测（2015–2026 样本外，扣 10bps 成本，30% 做空上限）：叠加 `--with-us-macro` 后，验证集集成平均 IC 由 `+0.0563` 提升至 **`+0.0630`**，最大回撤由 `-27.51%` 收敛至 **`-23.74%`**（Calmar 比率由 `0.46` 提升至 **`0.50`**），样本外净年化 `11.75%`、Sharpe `0.88`（对比同配置无宏观基线 `stock_former_full_pead_20261214`：净年化 `12.73%`、Sharpe `0.91`、MaxDD `-27.51%`）。
+>
+> 2026-12-21 RTX 5090 日线（`1d`）`--boost-vix-buffett` 实测（`runs/20261221_vix_buffett_boosted`，同为 `F=58, M=22, 30% 做空 + LSGate`，仅提高 VIX `2.0f/1.0l` 与巴菲特指数 `2.5f/1.0l` 权重，耗时 68.3 分钟）：12 年最大回撤进一步压低至 **`-17.27%`**（创日线全量实测新低，不到 `SPY -33.72%` 的一半），年化波动率 `12.72%`，2020 疫情年 **`+24.40%`**、2026 年 **`+23.85%`**（测试集 IC 高达 **`+0.0710`** / ICIR `+0.67`）；但过强的压力加权也会削弱牛市年份进攻性，12 年净年化为 `7.44%`、Sharpe `0.63`（适合追求极致回撤控制，或改用更温和倍率如 `1.4f/0.4l` / 与原版 `M=22` 模型等权融合）。
 >
 > 2026-12-17 RTX 5090 小时线（`1h`）实测（2007–2026 全量 34,970 根 1h K 线，2015–2026 完整 12 折样本外 20,925 根，扣 10bps 成本，耗时约 22.2 小时）：验证集集成平均 IC **`+0.0368`**、测试集平均 IC **`+0.0268`**；纯多头 `Top25 + LSGate` 样本外总收益 **`+471.70%`**、净年化 **`15.83%`**、Sharpe **`0.72`**（跑赢同期 SPY 年化 `11.15%` / 同池等权 `13.63%` / 同规则动量 `7.29%`，其中 2020 年 `+40.29%`、2022 熊市仅 `-1.38%`、2025 年 `+22.17%`、2026 年 `+42.34%`）；叠回 3 成做空（`L/S 70%/30% + LSGate`）后最大回撤由 `-53.09%` 收窄至 **`-39.23%`**（年化波动率降至 `15.13%`）。
 
@@ -589,6 +618,8 @@ $PY scripts/run_stockformer_1h.py all --hw 5090 --compile --checkpointing \
     --with-us-macro --with-futures-macro --conditioning hybrid \
     --out-dir src/strategies/output/runs/20261218_1h_futures_macro
 ```
+
+> 2026-12-21 RTX 5090 日线（`1d`）全量联合实测（`runs/20261221_full_all_macro`，`F=58, M=38`，`cond=hybrid(C=16)`，30% 做空上限 + `LSGate`，2015–2026 样本外扣 10bps，耗时 68.5 分钟）：最大回撤进一步收敛至 **`-21.30%`**、年化波动率降至 **`12.65%`**（创日线全量实测最低回撤与波动，2018 熊市 `+10.80%`、2022 熊市 `+4.03%`，近三年 2024–2026 测试集 IC 稳定在 `+0.044 ~ +0.058`）；但 2016/2023 两折因宏观特征维度较高出现负 IC，拉低 12 年整体净年化至 `8.93%`、Sharpe `0.74`（对比无期货 `M=22` 版本的 `11.75%` / `0.88` / `-23.74%`，说明跨资产期货更适合在更大训练集或更强正则/特征筛选下使用）。
 
 ### 2.13 基于 StockFormer 的强化学习（PPO）动态多空仓位分配
 

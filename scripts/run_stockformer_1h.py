@@ -193,6 +193,27 @@ def build_1h_cfg(args) -> SFConfig:
         cfg.event_loss_max_weight = max(1.0, float(args.event_loss_max_weight))
     if args.event_loss_bottom_ratio is not None:
         cfg.event_loss_bottom_tail_ratio = min(max(0.0, float(args.event_loss_bottom_ratio)), 0.50)
+    if args.boost_vix_buffett:
+        cfg.use_us_macro_factors = True
+        cfg.vix_feature_weight = 2.0
+        cfg.buffett_feature_weight = 2.5
+        cfg.use_macro_regime_loss_weights = True
+        cfg.vix_loss_weight = 1.0
+        cfg.buffett_loss_weight = 1.0
+    if args.vix_feature_weight is not None:
+        cfg.vix_feature_weight = max(0.0, float(args.vix_feature_weight))
+    if args.buffett_feature_weight is not None:
+        cfg.buffett_feature_weight = max(0.0, float(args.buffett_feature_weight))
+    if args.vix_loss_weight is not None:
+        cfg.vix_loss_weight = max(0.0, float(args.vix_loss_weight))
+        if cfg.vix_loss_weight > 0.0:
+            cfg.use_macro_regime_loss_weights = True
+    if args.buffett_loss_weight is not None:
+        cfg.buffett_loss_weight = max(0.0, float(args.buffett_loss_weight))
+        if cfg.buffett_loss_weight > 0.0:
+            cfg.use_macro_regime_loss_weights = True
+    if args.macro_loss_max_weight is not None:
+        cfg.macro_loss_max_weight = max(1.0, float(args.macro_loss_max_weight))
     if args.short_ratio is not None:
         cfg.short_ratio = min(max(0.0, args.short_ratio), 0.30)
     if args.short_k:
@@ -336,6 +357,16 @@ def main() -> None:
         type=float,
         help="bottom-tail ListNet share for short/landmine ranking (default: 0.30, max: 0.50)",
     )
+    ap.add_argument(
+        "--boost-vix-buffett",
+        action="store_true",
+        help="preset: enable --with-us-macro and boost VIX (feat x2.0, loss 1.0) & Buffett Indicator (feat x2.5, loss 1.0)",
+    )
+    ap.add_argument("--vix-feature-weight", type=float, help="input feature scaling for 6 VIX channels (default: 1.0)")
+    ap.add_argument("--buffett-feature-weight", type=float, help="input feature scaling for 2 Buffett Indicator channels (default: 1.0)")
+    ap.add_argument("--vix-loss-weight", type=float, help="date-level loss boost multiplier for VIX panic/spike stress (default: 0.0)")
+    ap.add_argument("--buffett-loss-weight", type=float, help="date-level loss boost multiplier for Buffett Indicator extreme/inflection (default: 0.0)")
+    ap.add_argument("--macro-loss-max-weight", type=float, help="hard upper cap for macro regime date loss weight (default: 3.5)")
 
     # Architecture & training overrides
     ap.add_argument("--batch-dates", type=int)
@@ -474,10 +505,14 @@ def main() -> None:
             explicit_flags.add("sec_events")
         if args.with_earnings_surprise or args.no_earnings_surprise:
             explicit_flags.add("earnings_surprise")
-        if args.with_us_macro or args.no_us_macro:
+        if args.with_us_macro or args.no_us_macro or args.boost_vix_buffett:
             explicit_flags.add("us_macro")
         if args.with_futures_macro or args.no_futures_macro:
             explicit_flags.add("futures_macro")
+        if args.vix_feature_weight is not None or args.boost_vix_buffett:
+            explicit_flags.add("vix_feature_weight")
+        if args.buffett_feature_weight is not None or args.boost_vix_buffett:
+            explicit_flags.add("buffett_feature_weight")
         if args.conditioning is not None:
             explicit_flags.add("conditioning")
         if args.condition_tokens is not None:
@@ -498,6 +533,8 @@ def main() -> None:
             f"us_macro={'on' if cfg.use_us_macro_factors else 'off'} "
             f"futures_macro={'on' if cfg.use_futures_macro_factors else 'off'} "
             f"event_loss={'on(x' + str(cfg.event_loss_strength) + ')' if cfg.use_event_weighted_loss else 'off'} "
+            f"vix_w=({cfg.vix_feature_weight:.1f}f/{cfg.vix_loss_weight:.1f}l) "
+            f"buffett_w=({cfg.buffett_feature_weight:.1f}f/{cfg.buffett_loss_weight:.1f}l) "
             f"ls_gate={'on' if cfg.use_long_short_gate else 'off'} "
             f"cond={cfg.conditioning_mode}(C={panel['cond'].shape[2] if 'cond' in panel else 0}) | "
             f"Model(d={cfg.d_model}, L={cfg.t_layers}+{cfg.x_layers}, H={cfg.heads}, "

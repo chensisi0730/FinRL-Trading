@@ -266,6 +266,11 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
                         if (getattr(cfg, "use_event_weighted_loss", False) and gp.event_weights is not None)
                         else None
                     )
+                    batch_date_weights = (
+                        gp.date_weights[t]
+                        if (getattr(cfg, "use_macro_regime_loss_weights", False) and gp.date_weights is not None)
+                        else None
+                    )
                     loss = compute_stockformer_training_loss(
                         main_scores=s_f,
                         aux_scores=a_f,
@@ -278,6 +283,7 @@ def train_fsdp_final(cfg: SFConfig, panel: Dict[str, np.ndarray]) -> Optional[Pa
                         num_stocks=gp.N,
                         event_weights=batch_event_weights,
                         bottom_tail_ratio=float(getattr(cfg, "event_loss_bottom_tail_ratio", 0.30)),
+                        date_weights=batch_date_weights,
                     ) / accum
                     loss.backward()
                     loss_acc += float(loss.detach().item())

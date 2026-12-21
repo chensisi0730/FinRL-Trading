@@ -17,6 +17,7 @@ import concurrent.futures
 import email.utils
 import hashlib
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -59,6 +60,21 @@ class LLMConfig:
     max_workers: int = 4
     max_retries: int = 2
     disable_thinking: bool = True
+    compact_output: bool = False
+
+
+def _is_private_or_local_url(url: str) -> bool:
+    """Return True if URL targets localhost or an RFC1918/private LAN IP (should bypass HTTP proxy)."""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+        if not host:
+            return False
+        if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+            return True
+        ip_obj = ipaddress.ip_address(host)
+        return bool(ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local)
+    except ValueError:
+        return False
 
 
 def norm_ticker(ticker: str) -> str:
@@ -149,13 +165,48 @@ def align_to_trading_date(
     cand_str = cand.strftime("%Y-%m-%d")
     if trading_dates is not None and len(trading_dates) > 0:
         arr = np.asarray(trading_dates, dtype="U10")
-        idx = int(np.searchsorted(arr, cand_str, side="left"))
-        if idx < len(arr):
-            return str(arr[idx])
-        # Beyond the last cached panel date -> snap to next weekday
+        if cand_str >= str(arr[0]):
+            idx = int(np.searchsorted(arr, cand_str, side="left"))
+            if idx < len(arr):
+                return str(arr[idx])
+        # Before the first or beyond the last cached panel date -> snap to next weekday
     while cand.weekday() >= 5:
         cand = cand + timedelta(days=1)
     return cand.strftime("%Y-%m-%d")
+
+
+def _parse_bool_flag(raw_value: Any, default_value: bool = False) -> bool:
+    """Safely parse LLM JSON boolean/integer/string flags without treating '0'/'false' as True."""
+    if raw_value is None:
+        return default_value
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, (int, float, np.number)):
+        numeric_value = float(raw_value)
+        return False if not np.isfinite(numeric_value) else numeric_value != 0.0
+    if isinstance(raw_value, str):
+        normalized_text = raw_value.strip().lower()
+        if normalized_text in {"0", "false", "no", "n", "off", "none", "null", ""}:
+            return False
+        if normalized_text in {"1", "true", "yes", "y", "on"}:
+            return True
+        try:
+            numeric_value = float(normalized_text)
+            return False if not np.isfinite(numeric_value) else numeric_value != 0.0
+        except ValueError:
+            return default_value
+    return bool(raw_value)
+
+
+def _parse_float_value(raw_value: Any, default_value: float = 0.0) -> float:
+    """Safely parse LLM numeric outputs, preserving valid 0.0 and falling back on invalid values."""
+    if raw_value is None or raw_value == "":
+        return default_value
+    try:
+        numeric_value = float(raw_value)
+        return default_value if not np.isfinite(numeric_value) else numeric_value
+    except (TypeError, ValueError):
+        return default_value
 
 
 class NewsSentimentCache:
@@ -200,6 +251,10 @@ class NewsSentimentCache:
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_ticker_date ON articles(ticker, effective_date)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_unscored ON articles(scored_at)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_articles_source_score_date "
+                "ON articles(source, sentiment_score, effective_date)"
+            )
             conn.commit()
 
     def upsert_raw_articles(self, rows: Iterable[Dict[str, Any]]) -> int:
@@ -309,9 +364,13 @@ class NewsSentimentCache:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         limit: Optional[int] = None,
+        source: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         clauses = ["sentiment_score IS NULL"]
         params: List[Any] = []
+        if source:
+            clauses.append("source = ?")
+            params.append(source)
         if tickers:
             normed = [norm_ticker(t) for t in tickers]
             placeholders = ",".join("?" for _ in normed)
@@ -335,6 +394,34 @@ class NewsSentimentCache:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def count_unscored(
+        self,
+        tickers: Optional[Sequence[str]] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        source: Optional[str] = None,
+    ) -> int:
+        clauses = ["sentiment_score IS NULL"]
+        params: List[Any] = []
+        if source:
+            clauses.append("source = ?")
+            params.append(source)
+        if tickers:
+            normed = [norm_ticker(t) for t in tickers]
+            placeholders = ",".join("?" for _ in normed)
+            clauses.append(f"ticker IN ({placeholders})")
+            params.extend(normed)
+        if start_date:
+            clauses.append("effective_date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("effective_date <= ?")
+            params.append(end_date)
+        where_sql = " AND ".join(clauses)
+        with self._connect() as conn:
+            row = conn.execute(f"SELECT COUNT(*) FROM articles WHERE {where_sql}", params).fetchone()
+            return int(row[0]) if row else 0
 
     def load_scored_df(
         self,
@@ -647,6 +734,16 @@ class QwenSentimentClient:
         '"reason": "12字以内中文核心原因"}'
     )
 
+    COMPACT_BATCH_SYSTEM_PROMPT = (
+        "你是华尔街美股量化新闻情绪打分引擎。对每条新闻独立评估其对对应股票未来1~20个交易日股价的影响，"
+        "严格只输出紧凑JSON数组（禁止任何解释、换行说明或Markdown代码块）。\n"
+        "每个元素格式为："
+        '{"i":整数序号,"s":-1.0到1.0分数(利空负/中性0/利好正),"c":0.0到1.0置信度,'
+        '"n":0或1(仅财务造假/监管调查/破产违约/财报暴雷下调指引/高管突辞/重大诉讼召回等重度利空为1),'
+        '"p":0或1(仅溢价并购/财报远超预期上调指引/重磅审批或巨额大单等重度利好为1),'
+        '"t":"earnings|guidance|mna|regulatory|legal|product|analyst|macro|general"}'
+    )
+
     def __init__(self, cfg: Optional[LLMConfig] = None):
         self.cfg = cfg or LLMConfig()
         self._local = threading.local()
@@ -655,6 +752,8 @@ class QwenSentimentClient:
         sess = getattr(self._local, "session", None)
         if sess is None:
             sess = requests.Session()
+            if _is_private_or_local_url(self.cfg.base_url):
+                sess.trust_env = False
             sess.headers.update(
                 {
                     "Authorization": f"Bearer {self.cfg.api_key}",
@@ -703,16 +802,22 @@ class QwenSentimentClient:
 
     def _score_one_chunk(self, chunk: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         lines = []
+        summary_limit = 160 if self.cfg.compact_output else 220
         for idx, art in enumerate(chunk):
             summary = (art.get("summary") or "").strip()
-            s_part = f" | 摘要: {summary[:220]}" if summary else ""
+            # EDGAR 公告正文：去掉 item 描述 / 文件描述 / accession 前缀，只把真正的正文送进 prompt
+            if "正文摘要：" in summary:
+                summary = summary.split("正文摘要：", 1)[1].strip()
+            s_part = f" | 摘要: {summary[:summary_limit]}" if summary else ""
             lines.append(f"[{idx}] 股票:{art['ticker']} | 标题: {art['title']}{s_part}")
         user_prompt = "请按 JSON 数组返回以下新闻的情绪与重度事件打分：\n" + "\n".join(lines)
 
+        system_prompt = self.COMPACT_BATCH_SYSTEM_PROMPT if self.cfg.compact_output else self.BATCH_SYSTEM_PROMPT
+        tokens_per_item = 42 if self.cfg.compact_output else 110
         raw = self.chat_completion(
-            system_prompt=self.BATCH_SYSTEM_PROMPT,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
-            max_tokens=max(400, 110 * len(chunk)),
+            max_tokens=max(400, tokens_per_item * len(chunk)),
             temperature=0.1,
         )
         parsed = _extract_json_payload(raw)
@@ -725,7 +830,7 @@ class QwenSentimentClient:
         for pos, item in enumerate(parsed):
             if not isinstance(item, dict):
                 continue
-            i = item.get("idx", pos)
+            i = item.get("idx", item.get("i", pos))
             try:
                 i = int(i)
             except (TypeError, ValueError):
@@ -735,10 +840,16 @@ class QwenSentimentClient:
         results: List[Dict[str, Any]] = []
         for idx, art in enumerate(chunk):
             it = by_idx.get(idx, {})
-            score = float(it.get("score", it.get("sentiment_score", 0.0)) or 0.0)
-            conf = float(it.get("conf", it.get("confidence", 0.6)) or 0.6)
-            sev_neg = bool(it.get("sev_neg", it.get("severe_negative", False)))
-            sev_pos = bool(it.get("sev_pos", it.get("severe_positive", False)))
+            raw_score = next((it[k] for k in ("score", "sentiment_score", "s") if k in it and it[k] is not None), 0.0)
+            raw_conf = next((it[k] for k in ("conf", "confidence", "c") if k in it and it[k] is not None), 0.6)
+            raw_sev_neg = next((it[k] for k in ("sev_neg", "severe_negative", "n") if k in it and it[k] is not None), False)
+            raw_sev_pos = next((it[k] for k in ("sev_pos", "severe_positive", "p") if k in it and it[k] is not None), False)
+            score = _parse_float_value(raw_score, default_value=0.0)
+            conf = _parse_float_value(raw_conf, default_value=0.6)
+            sev_neg = _parse_bool_flag(raw_sev_neg, default_value=False)
+            sev_pos = _parse_bool_flag(raw_sev_pos, default_value=False)
+            event_tag = str(it.get("tag", it.get("t", "general")) or "general")
+            reason_zh = str(it.get("reason", it.get("r", "")) or "")
             results.append(
                 {
                     "article_id": art["article_id"],
@@ -746,8 +857,8 @@ class QwenSentimentClient:
                     "confidence": float(np.clip(conf, 0.0, 1.0)),
                     "severe_negative": sev_neg,
                     "severe_positive": sev_pos,
-                    "event_tag": str(it.get("tag", "general")),
-                    "reason_zh": str(it.get("reason", "")),
+                    "event_tag": event_tag,
+                    "reason_zh": reason_zh,
                 }
             )
         return results
@@ -759,37 +870,90 @@ class QwenSentimentClient:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         limit: Optional[int] = None,
+        source: Optional[str] = None,
+        page_size: int = 4000,
     ) -> int:
-        """Batch-score all unscored articles in SQLite cache concurrently and persist immediately."""
-        unscored = cache.get_unscored(tickers=tickers, start_date=start_date, end_date=end_date, limit=limit)
-        if not unscored:
+        """Stream-batch score unscored articles in SQLite with bounded memory and immediate persistence."""
+        total_pending = cache.count_unscored(
+            tickers=tickers,
+            start_date=start_date,
+            end_date=end_date,
+            source=source,
+        )
+        if limit is not None:
+            total_pending = min(total_pending, int(limit))
+        if total_pending <= 0:
             return 0
 
         bs = max(1, int(self.cfg.batch_size))
-        chunks = [unscored[i : i + bs] for i in range(0, len(unscored), bs)]
+        workers = max(1, int(self.cfg.max_workers))
+        max_inflight = max(workers * 2, 2)
         total_scored = 0
+        total_chunks_done = 0
+        failed_ids: set[str] = set()
         t0 = time.time()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, self.cfg.max_workers)) as pool:
-            futs = {pool.submit(self._score_one_chunk, ch): ch for ch in chunks}
-            for done_idx, fut in enumerate(concurrent.futures.as_completed(futs), 1):
-                ch = futs[fut]
-                try:
-                    scored = fut.result()
-                    total_scored += cache.update_scores(scored, self.cfg.model)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Chunk scoring failed (%d articles), retrying individually: %s", len(ch), exc)
-                    for single in ch:
-                        try:
-                            scored_1 = self._score_one_chunk([single])
-                            total_scored += cache.update_scores(scored_1, self.cfg.model)
-                        except Exception as exc2:  # noqa: BLE001
-                            logger.error("Single article score failed (%s): %s", single.get("title", "")[:60], exc2)
-                if done_idx % 5 == 0 or done_idx == len(chunks):
-                    elapsed = max(time.time() - t0, 1e-3)
-                    print(
-                        f"[qwen3.8] scored {total_scored}/{len(unscored)} articles "
-                        f"({done_idx}/{len(chunks)} batches, {total_scored / elapsed:.1f} art/s)",
-                        flush=True,
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            while total_scored < total_pending:
+                remaining_budget = total_pending - total_scored
+                fetch_n = min(max(page_size, bs * workers * 4), remaining_budget + len(failed_ids))
+                rows = cache.get_unscored(
+                    tickers=tickers,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=fetch_n,
+                    source=source,
+                )
+                rows = [r for r in rows if r["article_id"] not in failed_ids]
+                if not rows:
+                    break
+                rows = rows[:remaining_budget]
+                chunks = [rows[i : i + bs] for i in range(0, len(rows), bs)]
+                chunk_iter = iter(chunks)
+                inflight: Dict[concurrent.futures.Future, List[Dict[str, Any]]] = {}
+
+                # Prime bounded worker queue
+                for _ in range(min(max_inflight, len(chunks))):
+                    ch = next(chunk_iter, None)
+                    if ch is None:
+                        break
+                    inflight[pool.submit(self._score_one_chunk, ch)] = ch
+
+                while inflight:
+                    done_set, _ = concurrent.futures.wait(
+                        inflight.keys(),
+                        return_when=concurrent.futures.FIRST_COMPLETED,
                     )
+                    for fut in done_set:
+                        ch = inflight.pop(fut)
+                        total_chunks_done += 1
+                        try:
+                            scored = fut.result()
+                            total_scored += cache.update_scores(scored, self.cfg.model)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("Chunk scoring failed (%d articles), retrying individually: %s", len(ch), exc)
+                            for single in ch:
+                                try:
+                                    scored_1 = self._score_one_chunk([single])
+                                    total_scored += cache.update_scores(scored_1, self.cfg.model)
+                                except Exception as exc2:  # noqa: BLE001
+                                    failed_ids.add(single["article_id"])
+                                    logger.error("Single article score failed (%s): %s", single.get("title", "")[:60], exc2)
+
+                        if total_chunks_done % 5 == 0 or total_scored >= total_pending:
+                            elapsed = max(time.time() - t0, 1e-3)
+                            rate = total_scored / elapsed
+                            eta_hours = ((total_pending - total_scored) / max(rate, 1e-6)) / 3600.0
+                            latest_eff = ch[-1].get("effective_date", "")
+                            print(
+                                f"[{self.cfg.model}] scored {total_scored:,}/{total_pending:,} articles "
+                                f"({total_scored / max(total_pending, 1) * 100:.2f}%, {rate:.2f} art/s, "
+                                f"ETA {eta_hours:.1f}h, date~{latest_eff})",
+                                flush=True,
+                            )
+
+                        nxt = next(chunk_iter, None)
+                        if nxt is not None:
+                            inflight[pool.submit(self._score_one_chunk, nxt)] = nxt
+
         return total_scored

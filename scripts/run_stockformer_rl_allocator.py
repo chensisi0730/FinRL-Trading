@@ -87,6 +87,9 @@ def main() -> None:
     parser.add_argument("--drawdown-penalty", type=float, default=1.50, help="Reward penalty on incremental drawdown")
     parser.add_argument("--downside-penalty", type=float, default=4.00, help="Reward penalty on squared negative returns")
     parser.add_argument("--turnover-penalty", type=float, default=0.15, help="Reward penalty on allocation turnover")
+    parser.add_argument("--vix-feature-weight", type=float, default=1.0, help="State scaling for 6 VIX channels (default: 1.0)")
+    parser.add_argument("--buffett-feature-weight", type=float, default=1.0, help="State scaling for 2 Buffett Indicator channels (default: 1.0)")
+    parser.add_argument("--boost-vix-buffett", action="store_true", help="Preset: VIX x2.0 & Buffett x2.5 state emphasis")
     parser.add_argument("--device", default="cuda", help="Compute device: cuda or cpu")
     args = parser.parse_args()
 
@@ -129,6 +132,8 @@ def main() -> None:
         drawdown_penalty=float(args.drawdown_penalty),
         downside_volatility_penalty=float(args.downside_penalty),
         turnover_penalty=float(args.turnover_penalty),
+        vix_feature_weight=2.0 if args.boost_vix_buffett and args.vix_feature_weight == 1.0 else float(args.vix_feature_weight),
+        buffett_feature_weight=2.5 if args.boost_vix_buffett and args.buffett_feature_weight == 1.0 else float(args.buffett_feature_weight),
         device=args.device,
     )
 

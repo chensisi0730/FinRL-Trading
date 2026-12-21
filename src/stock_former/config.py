@@ -270,6 +270,12 @@ class SFConfig:
     event_loss_strength: float = 1.0            # global multiplier for SEC event boost above baseline 1.0
     event_loss_max_weight: float = 4.0          # hard upper bound per sample to prevent gradient spikes
     event_loss_bottom_tail_ratio: float = 0.30  # bottom-tail ListNet share (aligns with 30% short cap)
+    vix_feature_weight: float = 1.0             # input feature scaling for 6 VIX channels (1.0 = baseline)
+    buffett_feature_weight: float = 1.0         # input feature scaling for 2 Buffett Indicator channels (1.0 = baseline)
+    use_macro_regime_loss_weights: bool = False # toggle: boost date-level loss weight on high-VIX / extreme-Buffett regimes
+    vix_loss_weight: float = 0.0                # date-level loss boost multiplier for VIX panic/spike stress
+    buffett_loss_weight: float = 0.0            # date-level loss boost multiplier for Buffett Indicator extreme/inflection
+    macro_loss_max_weight: float = 3.5          # hard upper cap on per-date macro regime loss weight
     ensemble: int = 3                  # seeds per fold, averaged at inference
     seed: int = 7
     device: str = "cuda"
