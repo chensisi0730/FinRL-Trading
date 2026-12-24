@@ -124,6 +124,10 @@ https://github.com/ZhuLinsen/daily_stock_analysis
 付费/低成本 API：FMP（你仓库已有 FMPFetcher）、Polygon 或 Finnhub 历史新闻接口；
 社交情绪（Reddit 散户情绪）：用 Arctic Shift（Reddit 历史归档）拉取 r/wallstreetbets 与 r/stocks 近 5 年帖子按股票代码聚合，只建议用于近 2–3 年微调（Fine-tuning）或风控。
 
+
+FNSPID 和SEC 财报打分
+
+
 变量命名要用英文全名，容易理解。
 rl_portfolio 和 StockFormer 是仓库里两条完全独立、并行的策略路线.
 本地有5090 32G , PRO5000 72G, 4卡H100 80G的三个电脑,

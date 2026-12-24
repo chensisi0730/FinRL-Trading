@@ -38,10 +38,16 @@ SEC_EVENT_FEATURES: List[str] = [
     "sec_days_since_filing_decay",
 ]
 
+EARNINGS_EVENT_TAGS = frozenset({
+    "earnings_release",
+    "earnings",
+})
+
 POSITIVE_CATALYST_TAGS = frozenset({
     "merger_completed",
     "material_agreement",
     "change_of_control",
+    "mna",
 })
 
 NEGATIVE_GOVERNANCE_WEIGHTS: Dict[str, float] = {
@@ -55,6 +61,11 @@ NEGATIVE_GOVERNANCE_WEIGHTS: Dict[str, float] = {
     "debt_obligation": 0.30,
     "plan_trading_suspension": 0.40,
 }
+
+LLM_CONDITIONAL_RISK_TAGS = frozenset({
+    "regulatory",
+    "legal",
+})
 
 
 def _normalize_ticker_symbol(ticker_symbol: str) -> str:
@@ -140,12 +151,23 @@ def load_sec_edgar_filings_frame(
     csv_fallback_path: Path = Path("data/news_archive/edgar_8k/edgar_8k_filings.csv"),
 ) -> pd.DataFrame:
     """Load SEC EDGAR 8-K/6-K records from SQLite cache (or CSV fallback)."""
-    columns = ["ticker", "effective_date", "event_tag", "sentiment_score", "confidence", "severe_negative"]
+    columns = [
+        "ticker",
+        "effective_date",
+        "event_tag",
+        "sentiment_score",
+        "confidence",
+        "severe_negative",
+        "severe_positive",
+        "title",
+    ]
     if sqlite_path.exists():
         try:
-            connection = sqlite3.connect(str(sqlite_path))
+            connection = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=15.0)
             query = (
-                "SELECT ticker, effective_date, event_tag, sentiment_score, confidence, severe_negative "
+                "SELECT ticker, effective_date, event_tag, sentiment_score, confidence, "
+                "severe_negative, COALESCE(severe_positive, 0) AS severe_positive, "
+                "COALESCE(title, '') AS title "
                 "FROM articles WHERE source = 'sec_edgar_8k'"
             )
             filings_frame = pd.read_sql_query(query, connection)
@@ -156,7 +178,10 @@ def load_sec_edgar_filings_frame(
             print(f"[sec-events] sqlite read warning ({exc}); trying CSV fallback", flush=True)
 
     if csv_fallback_path.exists():
-        filings_frame = pd.read_csv(csv_fallback_path, usecols=columns)
+        base_csv_columns = ["ticker", "effective_date", "event_tag", "sentiment_score", "confidence", "severe_negative"]
+        filings_frame = pd.read_csv(csv_fallback_path, usecols=base_csv_columns)
+        filings_frame["severe_positive"] = 0
+        filings_frame["title"] = ""
         return filings_frame
 
     return pd.DataFrame(columns=columns)
@@ -206,13 +231,34 @@ def build_sec_event_tensor_for_dates(
         severe_neg_flags = (
             work_frame["severe_negative"].astype(str).str.lower().isin({"1", "true", "yes"}).to_numpy(dtype=np.float32)
         )
-        event_tags = work_frame["event_tag"].fillna("").astype(str).to_numpy()
+        if "severe_positive" in work_frame.columns:
+            severe_pos_flags = (
+                work_frame["severe_positive"].astype(str).str.lower().isin({"1", "true", "yes"}).to_numpy(dtype=np.float32)
+            )
+        else:
+            severe_pos_flags = np.zeros(len(work_frame), dtype=np.float32)
+        event_tags = work_frame["event_tag"].fillna("").astype(str).str.strip().str.lower().to_numpy()
+        if "title" in work_frame.columns:
+            has_item_202 = work_frame["title"].fillna("").astype(str).str.contains("2.02", regex=False).to_numpy()
+        else:
+            has_item_202 = np.zeros(len(work_frame), dtype=bool)
 
         severe_magnitude = severe_neg_flags * np.maximum(np.abs(np.minimum(sentiment_values, -0.5)), 0.7)
-        earnings_indicator = (event_tags == "earnings_release").astype(np.float32)
-        positive_catalyst_indicator = np.isin(event_tags, list(POSITIVE_CATALYST_TAGS)).astype(np.float32)
+        earnings_indicator = (
+            np.isin(event_tags, list(EARNINGS_EVENT_TAGS)) | has_item_202
+        ).astype(np.float32)
+        positive_tag_mask = np.isin(event_tags, list(POSITIVE_CATALYST_TAGS)) & (
+            (event_tags != "mna") | (sentiment_values >= 0.0)
+        )
+        positive_catalyst_indicator = (positive_tag_mask | (severe_pos_flags > 0.5)).astype(np.float32)
         governance_risk_weights = np.array(
-            [NEGATIVE_GOVERNANCE_WEIGHTS.get(tag, 0.0) for tag in event_tags],
+            [
+                NEGATIVE_GOVERNANCE_WEIGHTS.get(
+                    tag,
+                    0.60 if (tag in LLM_CONDITIONAL_RISK_TAGS and sent_val <= -0.25) else 0.0,
+                )
+                for tag, sent_val in zip(event_tags, sentiment_values)
+            ],
             dtype=np.float32,
         )
 

@@ -275,7 +275,7 @@ $PY scripts/ib_futures_trade.py close --symbol MES --execute
    /home/css/miniconda3/bin/python3 scripts/build_news_sentiment_features.py --skip-fetch
    ```
 
-   - **默认只落元数据，不落正文**：`articles` 表里 `title/summary` 是「item 编号 + 中文释义 + accession」，`url` 指向 SEC 上的申报首页（`primaryDocument`），`sentiment_score` 是 item 规则分——**公告正文默认不下载**（266642 条里 0 条含正文）。要正文需显式加 `--fetch-text` 或 `--text-only`；一条 8-K 需要 2 次请求（`index.json` 找 EX-99 附件 + 取附件正文），6-K 直接取 `primaryDocument` 只需 1 次。全量补 2004–2026 约 24 小时，近 3 年（2024–2026，约 3.4 万条）约 2–4 小时，建议分批（`--text-start/--text-end/--text-max`）。
+   - **默认只落元数据，不落正文**：`articles` 表里 `title/summary` 是「item 编号 + 中文释义 + accession」，`url` 指向 SEC 上的申报首页（`primaryDocument`），`sentiment_score` 是 item 规则分——**公告正文默认不下载**（266642 条里 0 条含正文）。要正文需显式加 `--fetch-text` 或 `--text-only`；一条 8-K 需要 2 次请求（`index.json` 找 EX-99 附件 + 取附件正文），6-K 直接取 `primaryDocument` 只需 1 次。全量补 2004–2026 约 24 小时，近 3 年（2024–2026，约 3.4 万条）约 2–4 小时，建议分批（`--text-start/--text-end/--text-max`）。**送 LLM 打分时**：EDGAR 正文会先去掉 `EX-99.1 xxx.htm ... Exhibit 99.1` 开头套话，再截取前 **700 字符**（普通新闻仍为 160 字符），避免财报数字被 SEC 封面套话截掉；`--rebuild-features` 走 `news_features.build_news_features_for_panel` 重建 `news_features.npz`。
 
    - **为什么选 8-K**：8-K（Current Report，重大事件即时报告）是美股**唯一强制、结构化、免费**的事件披露渠道，事件发生后 4 个交易日内必须申报，且申报头部自带 **item 编号**（`2.02` 经营业绩、`2.01` 并购完成、`5.02` 高管变动、`1.03` 破产、`4.02` 财务重述、`3.01` 退市通知……）。**item 编号本身就是事件标签**，所以规则打分不需要大模型、零 token 成本，也没有版权问题。
    - **为什么还要 6-K**：6-K（Report of Foreign Private Issuer，外国私人发行人报告）是 ASML / AZN / BP / BTI / BUD / CCEP 这类 ADR 的披露表单，它们**只报 6-K 不报 8-K**；不开 `--include-6k` 这些公司 20 年里一条事件都没有。6-K 没有 item 编号，统一按中性事件 `foreign_6k` 入档（有 6.6 万条）。
@@ -290,6 +290,10 @@ $PY scripts/ib_futures_trade.py close --symbol MES --execute
      2. **官方映射会指向新设控股壳**：`company_tickers.json` 把 XOM 指到了 2026 年新设的 ExxonMobil Holdings Corp（仅 6 条 8-K），真正的 Exxon Mobil Corp 是 CIK 34088（328 条）。已写进 `ticker_cik_override.csv`，覆盖表优先级最高。
      3. **探针运行会覆盖产物**：早期版本的 `--tickers AAPL` 冒烟测试把 `run_summary.json` 和 `ticker_cik_map.csv` 刷成了单只股票版本（看起来像"只抓到 59 条"）。现在映射表**只增不覆盖**、探针运行写 `run_summary_probe.json`，且能自动从 `edgar_8k_filings.csv` 回收映射缓存。
    - **断点友好**：`ticker_cik_map.csv` 作为下次运行的缓存复用（兜底解析 258 个退市代码约 8 分钟，复用后秒过）；`refresh_raw_content` 保证重复运行只在拿到更长正文时覆盖，不会把已抓正文清空。
+   - **SEC 大模型打分与特征对齐升级（2026-12-24）**：
+     - `src/stock_former/sec_event_features.py` 已兼容大模型标签（`earnings` + 标题含 `2.02` 自动并入财报窗口、`mna` 与 `severe_positive=1` 并入空头防逼空利好催化、负面 `regulatory`/`legal` 并入治理风险），日线 `sec_event_features.npz` 与小时线 `sec_event_features_1h.npz` 已重建生效；
+     - `src/stock_former/llm_sentiment.py` 新增 `clean_sec_filing_summary`（剥离 SEC 封面法律套话与 `Form 20-F/40-F` 复选框，保留实质 `文件描述` 与 `700` 字符核心正文）及 SEC 专用紧凑提示词 `SEC_COMPACT_BATCH_SYSTEM_PROMPT`（要求识破 PR 套话、严抓稀释/违约/指引下调）；
+     - 后续本地模型空闲时，可用 `scripts/score_edgar_text.py --mark-rescore-zero --mark-rule-with-body --rebuild-features` 一键重打历史封面截断的 `0.0/general` 记录及已有正文的规则分记录（当前实测可升级 `39,936` 条，建议与 FNSPID 错峰运行）。
 
 8. **灌入 FNSPID 历史金融新闻、去重并用 `.env` 本地大模型错峰批量打分（`scripts/import_news_archive.py` + `scripts/dedupe_news_cache.py` + `scripts/score_fnspid_news.py`）**
    ```bash
@@ -314,7 +318,7 @@ $PY scripts/ib_futures_trade.py close --symbol MES --execute
    /home/css/miniconda3/bin/python3 scripts/build_news_sentiment_features.py --skip-fetch --skip-score --merge-panel
    ```
    - **全量灌库与去重实测（2026-12-21）**：扫描 `nasdaq_exteral_data.csv` 共 `15,549,299` 行，覆盖 **`8,540` 只美股代码**（`2007-01-03 ~ 2024-01-09`）；经 `scripts/dedupe_news_cache.py`（耗时 `32.1s`）清理历史两次不同哈希模式导入产生的 `962,675` 条重复行后，保留唯一 FNSPID 新闻 **`5,542,759` 条**（全部已打分记录零丢失）。其中当前 499 股训练面板覆盖 `1,255,271` 条唯一新闻，按 `--universe panel --max-per-ticker-day 2` 优先打分需处理 **`778,214` 条**（较全量 650 万条减少 **88%**，且剩余原始新闻均完整保留在 SQLite 供后续随时扩容补打）。
-   - **本地模型加速与避坑**：`src/stock_former/llm_sentiment.py` 已针对私网/局域网 `OPENAI_BASE_URL` 自动关闭系统代理（避免 `HTTP_PROXY` 引发 `502 Bad Gateway`），修复了模型输出重复 JSON 代码块及紧凑模式布尔字符串解析边界；实测 `.env` 本地 `deepseek-v4.1-flash` 在独占端点 + 紧凑 JSON（`batch=16, workers=2`）下吞吐稳定在 **`~1.20–1.21 art/s`**（约 `4,320 条/小时`，零超时），**切忌同时并发多个打分任务抢占同一端点**（双任务并发会导致频繁 120s 读超时、单任务吞吐腰斩至 `0.4–0.6 art/s`）。
+   - **本地模型加速与避坑**：`src/stock_former/llm_sentiment.py` 已针对私网/局域网 `OPENAI_BASE_URL` 自动关闭系统代理（避免 `HTTP_PROXY` 引发 `502 Bad Gateway`），修复了模型输出重复 JSON 代码块、紧凑模式布尔字符串解析边界以及 SQLite 连接文件描述符（FD）泄露（`_connect` 改为 `@contextmanager` 退出必关连接），并在 FNSPID 提示词中加入「主体相关性纪律」；同时在打分后处理（`llm_sentiment.apply_macro_headline_guard`）与特征构建侧（`news_features.compute_gpu_news_features`）双侧接入「大盘/板块综述防护规则」（对 `US STOCKS / GLOBAL MARKETS / Sector Update / Wall Street 涨跌 / S&P 500 收盘` 等综述强制 `event_tag='macro'`、清除 `severe` 标志、分数裁剪至 `±0.2`、置信度封顶 `0.25`，显式豁免「超/不及华尔街预期」「纳入/剔除标普 500」及 `sec_edgar_8k` 官方公告，历史已打分数据重建特征即生效）。实测 `.env` 本地 `deepseek-v4.1-flash` 独占端点 + 紧凑 JSON 下吞吐稳定在 **`~1.2–2.2 art/s`**（零超时），**切忌同时并发多个打分任务抢占同一端点**（双任务并发会导致频繁 120s 读超时、单任务吞吐腰斩至 `0.4–0.6 art/s`）。
 
 ---
 

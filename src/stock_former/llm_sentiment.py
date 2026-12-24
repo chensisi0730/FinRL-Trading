@@ -14,6 +14,7 @@ Key guarantees:
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import email.utils
 import hashlib
 import html
@@ -30,7 +31,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -47,6 +48,80 @@ DEFAULT_BASE_URL = "https://cline.ssdsadasfdasf.xyz/v1"
 DEFAULT_API_KEY = ""  # 由 .env 的 OPENAI_API_KEY 提供，禁止硬编码密钥
 DEFAULT_MODEL = "qwen3.8"
 
+# 宏观/大盘综述标题识别：这类新闻只是把指数或板块行情挂到个股代码上，
+# 不能把指数级波动当成单只股票的重度事件；同时显式豁免"超/不及华尔街预期"与"纳入/剔除标普500"等真个股事件。
+MACRO_HEADLINE_EXEMPT_PATTERN = re.compile(
+    r"(?:"
+    r"\b(?:beats?|misses?|tops?|lags?|exceeds?|falls?\s+short\s+of|impress(?:es|ed)?|disappoints?)\s+wall\s+st(?:reet)?\b"
+    r"|\bwall\s+st(?:reet)?\s+(?:estimates?|views?|forecasts?|expectations?|analysts?|consensus|targets?|upgrades?|downgrades?|ratings?)\b"
+    r"|\b(?:joins?|added\s+to|removed\s+from|dropped\s+from|enters?|exits?|inclusion\s+in)\s+(?:the\s+)?s\s*&\s*p\s*500\b"
+    r")",
+    re.IGNORECASE,
+)
+
+MACRO_HEADLINE_PATTERN = re.compile(
+    r"(?:"
+    r"^\s*U\.?S\.?\s+STOCKS\b"
+    r"|^\s*GLOBAL\s+MARKETS\b"
+    r"|^\s*MARKET\s+SNAPSHOT\b"
+    r"|^\s*MIDDAY\s+UPDATE\b"
+    r"|^\s*STOCKS\s+(?:CLOSE|END|OPEN|SLIP|RISE|FALL|GAIN|JUMP|TUMBLE|CLIMB|EDGE|DROP|SURGE|TRADE|EXTEND|ADVANCE|DECLINE)\b"
+    r"|\bWALL\s+ST(?:REET)?\s+(?:WEEK\s+AHEAD|RISES|FALLS|SLIDES|SLIPS|SLUMPS|GAINS|DROPS|CLIMBS|EDGES|OPENS|CLOSES|ENDS|TRADES|HOLDS|STEADIES|REBOUNDS|EXTENDS|TUMBLES|JUMPS|SURGES|ADVANCES|DECLINES|RALLIES|EYES|MIXED|SUBDUED|IS|ARE|SET|HIGHER|LOWER|FLAT|STARTS|TICKS|DRIFTS|WAVERS|PULLS\s+BACK|LITTLE\s+CHANGED)\b"
+    r"|\bCHOPPY\s+TRADING\s+ON\s+WALL\s+ST(?:REET)?\b"
+    r"|^\s*S\s*&\s*P\s+500\b"
+    r"|\bS\s*&\s*P\s+500\s+(?:ENDS|CLOSES|OPENS|RISES|FALLS|GAINS|DROPS|SLIPS|SLUMPS|EDGES|FUTURES|SET|HITS|POSTS|TUMBLES|CLIMBS|SURGES|DECLINES|ADVANCES|CONFIRMS|MOVERS)\b"
+    r"|\b(?:NASDAQ|DOW\s+JONES)\b.{0,40}\bS\s*&\s*P\s+500\b"
+    r"|\bS\s*&\s*P\s+500\b.{0,40}\b(?:NASDAQ|DOW\s+JONES|DOW)\b"
+    r"|\bS\s*&\s*P\s+500(?:'S)?\s+(?:BIGGEST|WORST|BEST)\b"
+    r"|^\s*DOW\s+JONES\b"
+    r"|\b(?:SECTOR|INDUSTRY)\s+UPDATE\b"
+    r"|\bSTOCK\s+MARKET\s+TODAY\b"
+    r")",
+    re.IGNORECASE,
+)
+MACRO_SCORE_ABS_CAP = 0.2
+MACRO_CONFIDENCE_CAP = 0.25
+
+
+def is_macro_roundup_headline(title: str) -> bool:
+    """Return True if title is a market/sector roundup headline (with stock-event exemptions)."""
+    headline_text = str(title or "").strip()
+    if not headline_text:
+        return False
+    if MACRO_HEADLINE_EXEMPT_PATTERN.search(headline_text):
+        return False
+    return bool(MACRO_HEADLINE_PATTERN.search(headline_text))
+
+
+def apply_macro_headline_guard(
+    title: str,
+    sentiment_score: float,
+    severe_negative: bool,
+    severe_positive: bool,
+    event_tag: str,
+    confidence: Optional[float] = None,
+    source: str = "",
+) -> tuple[float, bool, bool, str] | tuple[float, float, bool, bool, str]:
+    """Apply macro-roundup guard: force macro tag, clear severe flags, clamp score to ±0.2 & conf<=0.25."""
+    is_exempt_source = str(source or "").strip().lower() == "sec_edgar_8k"
+    triggered = (not is_exempt_source) and is_macro_roundup_headline(title)
+    if triggered:
+        guarded_score = float(np.clip(sentiment_score, -MACRO_SCORE_ABS_CAP, MACRO_SCORE_ABS_CAP))
+        guarded_sev_neg = False
+        guarded_sev_pos = False
+        guarded_tag = "macro"
+        guarded_conf = min(float(confidence), MACRO_CONFIDENCE_CAP) if confidence is not None else None
+    else:
+        guarded_score = float(sentiment_score)
+        guarded_sev_neg = bool(severe_negative)
+        guarded_sev_pos = bool(severe_positive)
+        guarded_tag = str(event_tag)
+        guarded_conf = float(confidence) if confidence is not None else None
+
+    if confidence is not None:
+        return guarded_score, float(guarded_conf), guarded_sev_neg, guarded_sev_pos, guarded_tag
+    return guarded_score, guarded_sev_neg, guarded_sev_pos, guarded_tag
+
 
 @dataclass
 class LLMConfig:
@@ -61,6 +136,7 @@ class LLMConfig:
     max_retries: int = 2
     disable_thinking: bool = True
     compact_output: bool = False
+    sec_filing_mode: bool = False
 
 
 def _is_private_or_local_url(url: str) -> bool:
@@ -218,11 +294,17 @@ class NewsSentimentCache:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Yield a WAL-mode SQLite connection and guarantee deterministic close on exit."""
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -767,6 +849,70 @@ class NewsCollector:
         return sorted(merged.values(), key=lambda x: x["published_utc"])
 
 
+def clean_sec_filing_summary(raw_summary: str, max_chars: int = 700) -> str:
+    """Strip SEC 8-K/6-K cover-page boilerplate so the LLM reads actual filing substance.
+
+    Preserves informative filing descriptions (e.g. ``TRANSACTION IN OWN SHARES``) while
+    skipping the repetitive SEC Washington D.C. header, registrant address, and Form 20-F/40-F
+    checkbox boilerplate that otherwise consumes the entire prompt budget.
+    """
+    text = (raw_summary or "").strip()
+    if not text:
+        return ""
+
+    file_description = ""
+    desc_match = re.search(r"文件描述：([^|]+)", text)
+    if desc_match:
+        candidate_desc = desc_match.group(1).strip()
+        if candidate_desc and candidate_desc.upper() not in {"8-K", "6-K", "8-K/A", "6-K/A", "FORM 8-K", "FORM 6-K"}:
+            file_description = candidate_desc
+
+    if "正文摘要：" in text:
+        body = text.split("正文摘要：", 1)[1].strip()
+    else:
+        body = text
+
+    body = QwenSentimentClient._strip_edgar_exhibit_prefix(body)
+    body = re.sub(r"[_\-—=]{4,}", " ", body)
+    body = re.sub(r"\s+", " ", body).strip()
+
+    head_probe = body[:650].upper()
+    has_sec_cover = (
+        "SECURITIES AND EXCHANGE COMMISSION" in head_probe
+        or "REPORT OF FOREIGN PRIVATE ISSUER" in head_probe
+        or "PURSUANT TO SECTION 13 OR 15(D)" in head_probe
+    )
+
+    if has_sec_cover and len(body) > 200:
+        # 1) Prefer jumping straight to the first substantive 8-K Item section (e.g. "Item 2.02", "Item 8.01")
+        item_match = re.search(r"\bItem\s+[1-9]\.\d{2}\b", body, flags=re.IGNORECASE)
+        if item_match and item_match.start() >= 80:
+            body = body[item_match.start() :].strip()
+        else:
+            # 2) Otherwise skip past the last cover-page checkbox / legal-header anchor
+            cover_end_patterns = (
+                r"Form\s+40-F(?:\s*[☒☐✓✔Xx])?",
+                r"Rule\s+12g3-2\(b\)[^.]{0,140}",
+                r"Emerging\s+growth\s+company[^.]{0,220}",
+                r"\(Address\s+of\s+principal\s+executive\s+office[s]?\)",
+                r"Indicate\s+by\s+check\s*mark[^.]{0,280}(?:Form\s+40-F|Exchange\s+Act|No\b|☐|☒)",
+            )
+            best_cut = 0
+            for pattern in cover_end_patterns:
+                for match in re.finditer(pattern, body[:1100], flags=re.IGNORECASE):
+                    best_cut = max(best_cut, match.end())
+            if best_cut > 0 and best_cut < len(body) - 40:
+                body = body[best_cut:].strip(" .:-;|")
+            elif len(body) > 550:
+                body = body[380:].strip()
+
+    if file_description and file_description.lower() not in body[:180].lower():
+        combined = f"[{file_description}] {body}" if body else f"[{file_description}]"
+    else:
+        combined = body
+    return combined[: max(100, int(max_chars))].strip()
+
+
 def _extract_json_payload(text: str) -> Any:
     """Robustly parse the first valid JSON array or object from LLM output."""
     if not text:
@@ -809,14 +955,42 @@ def _extract_json_payload(text: str) -> Any:
 class QwenSentimentClient:
     """High-throughput OpenAI-compatible LLM client tuned for qwen3.8."""
 
+    # EDGAR 公告正文（EX-99 新闻稿/6-K 附件）开头常有文件名与 Exhibit 套话，
+    # 普通新闻的 160 字截断会把真正的财报数字截掉，因此 EDGAR 正文单独放宽到 700 字。
+    EDGAR_PROMPT_CHAR_LIMIT = 700
+    EDGAR_EXHIBIT_PREFIX_PATTERN = re.compile(
+        r"^\s*(?:"
+        r"EX-?99(?:\.\d+)?\s+\d+\s+\S+\.(?:htm|html?)\s*"
+        r"|EX-?99(?:\.\d+)?(?:\s+Document)?\s*"
+        r"|Exhibit\s*99(?:\.\d+)?\s*"
+        r"|Document\s+"
+        r"|\S+\.(?:htm|html)\s+"
+        r")",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_edgar_exhibit_prefix(cls, edgar_body: str) -> str:
+        """去掉 EDGAR 正文开头的文件名/Exhibit 标签套话，让新闻稿标题尽早进入 prompt。"""
+        cleaned = edgar_body.lstrip()
+        for _ in range(8):
+            updated = cls.EDGAR_EXHIBIT_PREFIX_PATTERN.sub("", cleaned, count=1).lstrip()
+            if updated == cleaned:
+                break
+            cleaned = updated
+        return cleaned
+
     BATCH_SYSTEM_PROMPT = (
         "你是华尔街量化基金的金融新闻情绪与事件打分引擎。请对输入的每条美股新闻独立评估其对对应股票未来1~20个交易日股价的影响，"
         "严格只输出 JSON 数组（不要输出任何解释或 Markdown 代码块）。\n"
+        "主体相关性纪律：若新闻主体是大盘盘前/盘后综述（如 US STOCKS / Wall St / 美联储宏观早报）或其他公司事件、仅顺带提及当前股票或关联极弱，"
+        "必须给中性分 0.0、低置信度 conf<=0.2、tag 为 macro 或 general，且严禁将 sev_neg/sev_pos 设为 true；"
+        "泛泛财经自媒体推荐文（如 3 Stocks to Buy）置信度不应高于 0.4。\n"
         "每个元素格式为：\n"
         '{"idx": 整数序号, "score": -1.0到1.0浮点数(利空为负,中性为0,利好为正), '
         '"conf": 0.0到1.0置信度, '
-        '"sev_neg": true或false(仅限财务造假/监管调查/破产违约/财报暴雷大幅下调指引/高管突辞/重大诉讼召回等实质重度利空为true), '
-        '"sev_pos": true或false(仅限溢价并购要约/财报远超预期大幅上调指引/重磅审批通过或巨额大单等实质重度利好为true), '
+        '"sev_neg": true或false(仅限该股票自身发生财务造假/监管调查/破产违约/财报暴雷大幅下调指引/高管突辞/重大诉讼召回等实质重度利空为true), '
+        '"sev_pos": true或false(仅限该股票自身发生溢价并购要约/财报远超预期大幅上调指引/重磅审批通过或巨额大单等实质重度利好为true), '
         '"tag": "earnings|guidance|mna|regulatory|legal|product|analyst|macro|general", '
         '"reason": "12字以内中文核心原因"}'
     )
@@ -824,11 +998,25 @@ class QwenSentimentClient:
     COMPACT_BATCH_SYSTEM_PROMPT = (
         "你是华尔街美股量化新闻情绪打分引擎。对每条新闻独立评估其对对应股票未来1~20个交易日股价的影响，"
         "严格只输出紧凑JSON数组（禁止任何解释、换行说明或Markdown代码块）。\n"
+        "主体相关性纪律：若新闻主体是大盘综述(如US STOCKS/Wall St/美联储早报)或其他公司、仅顺带提及该股票或无关，"
+        "必须给s=0.0、c<=0.2、t为macro或general，严禁标n=1或p=1；自媒体泛泛荐股文c<=0.4。\n"
         "每个元素格式为："
         '{"i":整数序号,"s":-1.0到1.0分数(利空负/中性0/利好正),"c":0.0到1.0置信度,'
-        '"n":0或1(仅财务造假/监管调查/破产违约/财报暴雷下调指引/高管突辞/重大诉讼召回等重度利空为1),'
-        '"p":0或1(仅溢价并购/财报远超预期上调指引/重磅审批或巨额大单等重度利好为1),'
+        '"n":0或1(仅该股票自身财务造假/监管调查/破产违约/财报暴雷下调指引/高管突辞/重大诉讼召回等重度利空为1),'
+        '"p":0或1(仅该股票自身溢价并购/财报远超预期上调指引/重磅审批或巨额大单等重度利好为1),'
         '"t":"earnings|guidance|mna|regulatory|legal|product|analyst|macro|general"}'
+    )
+
+    SEC_COMPACT_BATCH_SYSTEM_PROMPT = (
+        "你是华尔街美股量化基金的SEC公告（8-K/6-K）专业审查引擎。请识破上市公司公关客套话，严格评估每份公告对未来1~20个交易日股价的实质影响，"
+        "严格只输出紧凑JSON数组（禁止解释或Markdown代码块）。\n"
+        "打分纪律：常规程序性披露/股东会例行投票/无方向6-K给0.0；只有实质业绩超预期、上调指引、重大利好合约、大额回购或溢价并购才给正分；"
+        "对业绩不及预期、下调指引、增发稀释(equity dilution)、债务违约/加速到期、高管突辞、监管调查、重大诉讼或商誉减值果断给负分。\n"
+        "每个元素格式为："
+        '{"i":整数序号,"s":-1.0到1.0分数,"c":0.0到1.0置信度,'
+        '"n":0或1(仅破产违约/退市/财务重述/监管调查/财报暴雷砍指引/重大减值或败诉等重度利空为1),'
+        '"p":0或1(仅溢价并购/财报远超预期并上调指引/重磅获批或巨额协议等重度利好为1),'
+        '"t":"earnings_release|guidance|merger_completed|material_agreement|agreement_terminated|officer_change|equity_dilution|regulatory|legal|general"}'
     )
 
     def __init__(self, cfg: Optional[LLMConfig] = None):
@@ -889,18 +1077,26 @@ class QwenSentimentClient:
 
     def _score_one_chunk(self, chunk: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         lines = []
-        summary_limit = 160 if self.cfg.compact_output else 220
+        is_sec_mode = bool(self.cfg.sec_filing_mode)
+        default_summary_limit = 160 if self.cfg.compact_output else 220
         for idx, art in enumerate(chunk):
-            summary = (art.get("summary") or "").strip()
-            # EDGAR 公告正文：去掉 item 描述 / 文件描述 / accession 前缀，只把真正的正文送进 prompt
-            if "正文摘要：" in summary:
-                summary = summary.split("正文摘要：", 1)[1].strip()
-            s_part = f" | 摘要: {summary[:summary_limit]}" if summary else ""
+            raw_summary = (art.get("summary") or "").strip()
+            if is_sec_mode or "正文摘要：" in raw_summary:
+                summary_limit = max(default_summary_limit, self.EDGAR_PROMPT_CHAR_LIMIT)
+                summary = clean_sec_filing_summary(raw_summary, max_chars=summary_limit)
+            else:
+                summary = raw_summary[:default_summary_limit]
+            s_part = f" | 摘要: {summary}" if summary else ""
             lines.append(f"[{idx}] 股票:{art['ticker']} | 标题: {art['title']}{s_part}")
         user_prompt = "请按 JSON 数组返回以下新闻的情绪与重度事件打分：\n" + "\n".join(lines)
 
-        system_prompt = self.COMPACT_BATCH_SYSTEM_PROMPT if self.cfg.compact_output else self.BATCH_SYSTEM_PROMPT
-        tokens_per_item = 42 if self.cfg.compact_output else 110
+        if is_sec_mode and self.cfg.compact_output:
+            system_prompt = self.SEC_COMPACT_BATCH_SYSTEM_PROMPT
+        elif self.cfg.compact_output:
+            system_prompt = self.COMPACT_BATCH_SYSTEM_PROMPT
+        else:
+            system_prompt = self.BATCH_SYSTEM_PROMPT
+        tokens_per_item = 48 if self.cfg.compact_output else 110
         raw = self.chat_completion(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -937,6 +1133,15 @@ class QwenSentimentClient:
             sev_pos = _parse_bool_flag(raw_sev_pos, default_value=False)
             event_tag = str(it.get("tag", it.get("t", "general")) or "general")
             reason_zh = str(it.get("reason", it.get("r", "")) or "")
+            score, conf, sev_neg, sev_pos, event_tag = apply_macro_headline_guard(
+                art.get("title", ""),
+                score,
+                sev_neg,
+                sev_pos,
+                event_tag,
+                confidence=conf,
+                source="sec_edgar_8k" if self.cfg.sec_filing_mode else str(art.get("source", "")),
+            )
             results.append(
                 {
                     "article_id": art["article_id"],

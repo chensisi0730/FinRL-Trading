@@ -14,7 +14,7 @@ from __future__ import annotations
 import concurrent.futures
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -30,9 +30,12 @@ from .dsa_sentiment import (
 )
 from .llm_sentiment import (
     LLMConfig,
+    MACRO_CONFIDENCE_CAP,
+    MACRO_SCORE_ABS_CAP,
     NewsCollector,
     NewsSentimentCache,
     QwenSentimentClient,
+    is_macro_roundup_headline,
     norm_ticker,
 )
 
@@ -171,6 +174,30 @@ def compute_gpu_news_features(
             sc = df["sentiment_score"].astype(np.float32).to_numpy()
             cf = np.clip(df["confidence"].fillna(0.6).astype(np.float32).to_numpy(), 0.05, 1.0)
             sn = df["severe_negative"].fillna(0).astype(np.float32).to_numpy()
+
+            # Feature-side macro roundup guard: clamp market/sector roundup headlines to ±0.2,
+            # cap confidence at 0.25, and clear severe_negative (applies to historical rows too).
+            if "title" in df.columns:
+                titles_arr = df["title"].fillna("").astype(str).tolist()
+                if "source" in df.columns:
+                    sources_arr = df["source"].fillna("").astype(str).str.lower().tolist()
+                else:
+                    sources_arr = [""] * len(titles_arr)
+                macro_mask = np.array(
+                    [
+                        (src != "sec_edgar_8k") and is_macro_roundup_headline(title_text)
+                        for src, title_text in zip(sources_arr, titles_arr)
+                    ],
+                    dtype=bool,
+                )
+                if np.any(macro_mask):
+                    sc = sc.copy()
+                    cf = cf.copy()
+                    sn = sn.copy()
+                    sc[macro_mask] = np.clip(sc[macro_mask], -MACRO_SCORE_ABS_CAP, MACRO_SCORE_ABS_CAP)
+                    cf[macro_mask] = np.minimum(cf[macro_mask], MACRO_CONFIDENCE_CAP)
+                    sn[macro_mask] = 0.0
+
             sev_mag = sn * np.maximum(np.abs(np.minimum(sc, -0.3)), 0.5)
 
             np.add.at(daily_w_sent, (di, tj), sc * cf)
@@ -452,6 +479,45 @@ def run_news_feature_pipeline(
         "market_light_shape": market_feats.shape,
         "feature_names": NEWS_FEATURES,
         "market_names": DSA_MARKET_FEATURES,
+        "news_active_stock_days": len(summary_df),
+        "news_npz": str(npz_path),
+    }
+
+
+def build_news_features_for_panel(
+    config: Any,
+    db_path: str | Path | None = None,
+    merge_panel: bool = False,
+    device: str = "cuda",
+) -> Dict[str, object]:
+    """从现有 SQLite 打分缓存重建 ``news_features.npz``（不联网、不调用 LLM）。
+
+    供 ``score_edgar_text.py`` / ``score_fnspid_news.py`` 的 ``--rebuild-features``
+    开关调用：只做「读缓存 → GPU 聚合特征 → 落盘」三步，与 ``run_news_feature_pipeline``
+    的 ``skip_fetch=True, skip_score=True`` 等价，但支持自定义 ``db_path``。
+    """
+    data_dir = Path(getattr(config, "data_dir", "data/stock_former"))
+    panel_path = data_dir / "panel.npz"
+    if not panel_path.exists():
+        raise FileNotFoundError(f"Base panel not found: {panel_path}")
+    with np.load(panel_path, allow_pickle=False) as panel:
+        panel_dates = [str(d)[:10] for d in panel["dates"]]
+        panel_tickers = [norm_ticker(t) for t in panel["tickers"]]
+    cache_path = Path(db_path) if db_path else data_dir / "news_sentiment_cache.sqlite"
+    scored_df = NewsSentimentCache(cache_path).load_scored_df()
+    feats, market_feats, summary_df = compute_gpu_news_features(
+        scored_df=scored_df,
+        dates=panel_dates,
+        tickers=panel_tickers,
+        device=device,
+    )
+    npz_path = save_news_features(data_dir, feats, market_feats, panel_dates, panel_tickers, summary_df)
+    if merge_panel:
+        merge_news_into_panel(panel_path, npz_path)
+    return {
+        "total_scored_cached": len(scored_df),
+        "stock_tensor_shape": feats.shape,
+        "market_light_shape": market_feats.shape,
         "news_active_stock_days": len(summary_df),
         "news_npz": str(npz_path),
     }
