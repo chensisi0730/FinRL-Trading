@@ -577,6 +577,26 @@ class NewsSentimentCache:
             row = conn.execute(sql, params).fetchone()
             return int(row[0]) if row else 0
 
+    def get_unscored_by_ids(self, article_ids: Sequence[str], chunk_size: int = 400) -> List[Dict[str, Any]]:
+        """按 ``article_id`` 批量取仍未打分的文章（用于端点抖动的延迟重试阶段）。"""
+        ids = [str(a) for a in article_ids if a]
+        results: List[Dict[str, Any]] = []
+        if not ids:
+            return results
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            for start in range(0, len(ids), max(1, int(chunk_size))):
+                part = ids[start : start + max(1, int(chunk_size))]
+                placeholders = ",".join("?" for _ in part)
+                sql = f"""
+                    SELECT article_id, ticker, published_utc, effective_date, publisher, title, summary
+                      FROM articles
+                     WHERE article_id IN ({placeholders})
+                       AND sentiment_score IS NULL
+                """
+                results.extend(dict(r) for r in conn.execute(sql, part).fetchall())
+        return results
+
     def load_scored_df(
         self,
         tickers: Optional[Sequence[str]] = None,
@@ -913,6 +933,24 @@ def clean_sec_filing_summary(raw_summary: str, max_chars: int = 700) -> str:
     return combined[: max(100, int(max_chars))].strip()
 
 
+def _is_transient_endpoint_error(exc: BaseException) -> bool:
+    """判断异常是否来自模型端点连接/超时（端点抖动），用于避免失败后长时间逐条空转重试。"""
+    message = f"{type(exc).__name__}: {exc}".lower()
+    for marker in (
+        "connecttimeout",
+        "readtimeout",
+        "timedout",
+        "max retries exceeded",
+        "connection refused",
+        "connection reset",
+        "connection to ",
+        "timeout=",
+    ):
+        if marker in message:
+            return True
+    return False
+
+
 def _extract_json_payload(text: str) -> Any:
     """Robustly parse the first valid JSON array or object from LLM output."""
     if not text:
@@ -1185,6 +1223,7 @@ class QwenSentimentClient:
         total_scored = 0
         total_chunks_done = 0
         failed_ids: set[str] = set()
+        wait_rounds = 0
         t0 = time.time()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1201,7 +1240,24 @@ class QwenSentimentClient:
                 )
                 rows = [r for r in rows if r["article_id"] not in failed_ids]
                 if not rows:
-                    break
+                    if not failed_ids:
+                        break
+                    # 端点长时间不可用时候选页会被 deferred 名单占满：指数退避等待后清空名单重试，
+                    # 避免主循环提前退出（端点恢复后再也无行可取）。
+                    wait_seconds = min(300, 30 * (2 ** min(wait_rounds, 4)))
+                    logger.warning(
+                        "All fetched rows are deferred failures (%d ids); sleeping %ds before retrying",
+                        len(failed_ids),
+                        wait_seconds,
+                    )
+                    print(
+                        f"[{self.cfg.model}] endpoint unavailable; retrying {len(failed_ids):,} deferred articles after {wait_seconds}s backoff",
+                        flush=True,
+                    )
+                    time.sleep(wait_seconds)
+                    failed_ids.clear()
+                    wait_rounds += 1
+                    continue
                 rows = rows[:remaining_budget]
                 chunks = [rows[i : i + bs] for i in range(0, len(rows), bs)]
                 chunk_iter = iter(chunks)
@@ -1225,15 +1281,37 @@ class QwenSentimentClient:
                         try:
                             scored = fut.result()
                             total_scored += cache.update_scores(scored, self.cfg.model)
+                            wait_rounds = 0
                         except Exception as exc:  # noqa: BLE001
-                            logger.warning("Chunk scoring failed (%d articles), retrying individually: %s", len(ch), exc)
-                            for single in ch:
-                                try:
-                                    scored_1 = self._score_one_chunk([single])
-                                    total_scored += cache.update_scores(scored_1, self.cfg.model)
-                                except Exception as exc2:  # noqa: BLE001
-                                    failed_ids.add(single["article_id"])
-                                    logger.error("Single article score failed (%s): %s", single.get("title", "")[:60], exc2)
+                            if _is_transient_endpoint_error(exc):
+                                # 端点超时/断连时不做逐条串行重试（20 条 × 3 次 × 120 秒会空转数小时），
+                                # 统一进延迟重试名单，等本轮主循环结束后再补打一次。
+                                logger.warning(
+                                    "Chunk scoring deferred (%d articles), endpoint transient error: %s",
+                                    len(ch),
+                                    exc,
+                                )
+                                failed_ids.update(article["article_id"] for article in ch)
+                            else:
+                                logger.warning("Chunk scoring failed (%d articles), retrying individually: %s", len(ch), exc)
+                                endpoint_down = False
+                                for pos, single in enumerate(ch):
+                                    if endpoint_down:
+                                        failed_ids.add(single["article_id"])
+                                        continue
+                                    try:
+                                        scored_1 = self._score_one_chunk([single])
+                                        total_scored += cache.update_scores(scored_1, self.cfg.model)
+                                    except Exception as exc2:  # noqa: BLE001
+                                        failed_ids.add(single["article_id"])
+                                        if _is_transient_endpoint_error(exc2):
+                                            endpoint_down = True
+                                            logger.warning(
+                                                "Endpoint unavailable during individual retry, deferring remaining %d articles",
+                                                len(ch) - pos - 1,
+                                            )
+                                        else:
+                                            logger.error("Single article score failed (%s): %s", single.get("title", "")[:60], exc2)
 
                         if total_chunks_done % 5 == 0 or total_scored >= total_pending:
                             elapsed = max(time.time() - t0, 1e-3)
@@ -1250,5 +1328,36 @@ class QwenSentimentClient:
                         nxt = next(chunk_iter, None)
                         if nxt is not None:
                             inflight[pool.submit(self._score_one_chunk, nxt)] = nxt
+
+        # 延迟重试阶段：给端点抖动期间失败的批次一次补打机会；连续失败则提前放弃，留待下次运行。
+        if failed_ids:
+            retry_rows = cache.get_unscored_by_ids(sorted(failed_ids))
+            retry_scored = 0
+            consecutive_failures = 0
+            for start in range(0, len(retry_rows), bs):
+                ch = retry_rows[start : start + bs]
+                try:
+                    scored = self._score_one_chunk(ch)
+                    retry_scored += cache.update_scores(scored, self.cfg.model)
+                    consecutive_failures = 0
+                except Exception as exc:  # noqa: BLE001
+                    consecutive_failures += 1
+                    logger.warning("Deferred retry failed (%d articles): %s", len(ch), exc)
+                    if consecutive_failures >= 3:
+                        logger.warning(
+                            "Deferred retry aborted after %d consecutive failures; %d articles remain unscored for next run",
+                            consecutive_failures,
+                            len(retry_rows) - start,
+                        )
+                        break
+            if retry_scored:
+                total_scored += retry_scored
+                print(
+                    f"[{self.cfg.model}] deferred retry recovered {retry_scored:,}/{len(retry_rows):,} articles "
+                    f"(total scored {total_scored:,})",
+                    flush=True,
+                )
+            elif retry_rows:
+                logger.warning("Deferred retry pass recovered 0/%d articles", len(retry_rows))
 
         return total_scored
