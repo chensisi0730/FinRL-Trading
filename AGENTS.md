@@ -121,12 +121,12 @@ https://github.com/ZhuLinsen/daily_stock_analysis
 20 年+ 高信噪比事件（官方免费）：SEC EDGAR 8-K（美国证监会重大事件公告），通过官方免费接口拉取每家公司历年 8-K 摘要（财报超预期、并购、高管变动、诉讼），无版权问题、覆盖全历史且事件驱动信号远强于普通财经水文。
 2024–至今（衔接实盘）：
 免费方案：GDELT（全球事件与新闻数据库，2015 至今全量）+ 现有 build_news_sentiment_features.py 的 Google/Yahoo 分窗拉取；
-付费/低成本 API：FMP（你仓库已有 FMPFetcher）、Polygon 或 Finnhub 历史新闻接口；
+付费/低成本 API：FMP（你仓库已有 FMPFetcher）、Polygon 或 Finnhub 历史新闻接口；=
 社交情绪（Reddit 散户情绪）：用 Arctic Shift（Reddit 历史归档）拉取 r/wallstreetbets 与 r/stocks 近 5 年帖子按股票代码聚合，只建议用于近 2–3 年微调（Fine-tuning）或风控。
 
 
 FNSPID 和SEC 财报打分
-
+期货 CTA.
 
 变量命名要用英文全名，容易理解。
 rl_portfolio 和 StockFormer 是仓库里两条完全独立、并行的策略路线.

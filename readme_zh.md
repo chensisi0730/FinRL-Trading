@@ -318,7 +318,7 @@ $PY scripts/ib_futures_trade.py close --symbol MES --execute
    /home/css/miniconda3/bin/python3 scripts/build_news_sentiment_features.py --skip-fetch --skip-score --merge-panel
    ```
    - **全量灌库与去重实测（2026-12-21）**：扫描 `nasdaq_exteral_data.csv` 共 `15,549,299` 行，覆盖 **`8,540` 只美股代码**（`2007-01-03 ~ 2024-01-09`）；经 `scripts/dedupe_news_cache.py`（耗时 `32.1s`）清理历史两次不同哈希模式导入产生的 `962,675` 条重复行后，保留唯一 FNSPID 新闻 **`5,542,759` 条**（全部已打分记录零丢失）。其中当前 499 股训练面板覆盖 `1,255,271` 条唯一新闻，按 `--universe panel --max-per-ticker-day 2` 优先打分需处理 **`778,214` 条**（较全量 650 万条减少 **88%**，且剩余原始新闻均完整保留在 SQLite 供后续随时扩容补打）。
-   - **本地模型加速与避坑**：`src/stock_former/llm_sentiment.py` 已针对私网/局域网 `OPENAI_BASE_URL` 自动关闭系统代理（避免 `HTTP_PROXY` 引发 `502 Bad Gateway`），修复了模型输出重复 JSON 代码块、紧凑模式布尔字符串解析边界以及 SQLite 连接文件描述符（FD）泄露（`_connect` 改为 `@contextmanager` 退出必关连接），并在 FNSPID 提示词中加入「主体相关性纪律」；同时在打分后处理（`llm_sentiment.apply_macro_headline_guard`）与特征构建侧（`news_features.compute_gpu_news_features`）双侧接入「大盘/板块综述防护规则」（对 `US STOCKS / GLOBAL MARKETS / Sector Update / Wall Street 涨跌 / S&P 500 收盘` 等综述强制 `event_tag='macro'`、清除 `severe` 标志、分数裁剪至 `±0.2`、置信度封顶 `0.25`，显式豁免「超/不及华尔街预期」「纳入/剔除标普 500」及 `sec_edgar_8k` 官方公告，历史已打分数据重建特征即生效）。实测 `.env` 本地 `deepseek-v4.1-flash` 独占端点 + 紧凑 JSON 下吞吐稳定在 **`~1.2–2.2 art/s`**（零超时），**切忌同时并发多个打分任务抢占同一端点**（双任务并发会导致频繁 120s 读超时、单任务吞吐腰斩至 `0.4–0.6 art/s`）。针对远端端点偶发断连/超时：`score_cached_unscored` 现对连接级失败（`ConnectTimeout/ReadTimeout/Max retries exceeded/Connection refused` 等，经 `_is_transient_endpoint_error` 识别）**不再逐条串行重试**，改为先记入延迟重试名单（`failed_ids`），主循环结束后用 `NewsSentimentCache.get_unscored_by_ids` 统一补打一次，连续 3 块失败即中止并留待下次运行，避免空转数小时；若候选页整页都被延迟名单占满且端点仍不可用，则指数退避（30s 起、上限 300s）后清空名单重试，避免端点恢复前主循环提前退出（旧版本曾因此提前结束一轮）。
+   - **本地模型加速与避坑**：`src/stock_former/llm_sentiment.py` 已针对私网/局域网 `OPENAI_BASE_URL` 自动关闭系统代理（避免 `HTTP_PROXY` 引发 `502 Bad Gateway`），修复了模型输出重复 JSON 代码块、紧凑模式布尔字符串解析边界以及 SQLite 连接文件描述符（FD）泄露（`_connect` 改为 `@contextmanager` 退出必关连接），并在 FNSPID 提示词中加入「主体相关性纪律」；同时在打分后处理（`llm_sentiment.apply_macro_headline_guard`）与特征构建侧（`news_features.compute_gpu_news_features`）双侧接入「大盘/板块综述防护规则」（对 `US STOCKS / GLOBAL MARKETS / Sector Update / Wall Street 涨跌 / S&P 500 收盘` 等综述强制 `event_tag='macro'`、清除 `severe` 标志、分数裁剪至 `±0.2`、置信度封顶 `0.25`，显式豁免「超/不及华尔街预期」「纳入/剔除标普 500」及 `sec_edgar_8k` 官方公告，历史已打分数据重建特征即生效）。实测 `.env` 本地 `deepseek-v4.1-flash` 独占端点 + 紧凑 JSON 下吞吐稳定在 **`~1.2–2.2 art/s`**（零超时），**切忌同时并发多个打分任务抢占同一端点**（双任务并发会导致频繁 120s 读超时、单任务吞吐腰斩至 `0.4–0.6 art/s`）。针对远端端点偶发断连/超时：`score_cached_unscored` 现对连接级失败（`ConnectTimeout/ReadTimeout/Max retries exceeded/Connection refused` 等，经 `_is_transient_endpoint_error` 识别）**不再逐条串行重试**，改为先记入延迟重试名单（`failed_ids`），主循环结束后用 `NewsSentimentCache.get_unscored_by_ids` 统一补打一次，连续 3 块失败即中止并留待下次运行，避免空转数小时；若候选页整页都被延迟名单占满且端点仍不可用，则指数退避（30s 起、上限 300s）后清空名单重试，避免端点恢复前主循环提前退出（旧版本曾因此提前结束一轮）。2026-12-29 模型端点确认版本号为 `deepseek-v4.1-flash-1214` 后，将 `.env` 的 `OPENAI_MODEL` 更新为该名称，并把**旧模型打分**的记录（SEC 8-K/6-K 的 LLM 打分 `44,725` 条 + 早期 `qwen3.8` 的 RSS 打分 `36` 条，共 `44,761` 条）备份到 SQLite 表 `articles_old_model_backup_20261229` 后清空，用 `scripts/score_edgar_text.py` 以新模型重新打分（`--rebuild-features` 自动刷新 `sec_event_features.npz` 与 `news_features.npz`）；`edgar_8k_items_rule_v1` 的 `221,917` 条硬事件规则分保留不动。
 
 ---
 
@@ -655,6 +655,103 @@ $PY scripts/run_stockformer_rl_allocator.py \
 > 2026-12-21 RTX 5090 实测（`2018–2026` 严格 9 年滚动样本外，扣 10bps 成本，空头上限 30%）：
 > - **日线（`1d`）**：`StockFormer + PPO RL` 累计总收益 **`+267.87%`**、净年化 **`15.75%`**、Sharpe **`0.86`**、MaxDD **`-31.38%`**、Calmar **`0.50`**，全面跑赢同期 `SPY`（年化 `13.38%` / Sharpe `0.75` / MaxDD `-33.72%`）与 `SPY>MA200` 趋势闸门（年化 `12.75%` / Sharpe `0.79` / MaxDD `-34.25%`），其中 2020 疫情年收益达 **`+41.4%`**、2022 熊市仅 `-1.3%`；
 > - **小时线（`1h`）**：`StockFormer + PPO RL` 累计总收益 **`+192.95%`**、净年化 **`12.88%`**、Sharpe **`0.69`**，跑赢同期 `Fixed L/S (70%/30%)`（年化 `8.63%` / Sharpe `0.58`）、`TrendGate`（年化 `7.09%` / Sharpe `0.46`）与 `SPY`（年化 `11.39%` / Sharpe `0.67`），其中 2022 大熊市自动降至 34.3% 多头 + 63.3% 现金防御并逆势取得 **`+10.8%`** 正收益。
+
+### 2.14 期货日内短线量价模型（严格不隔夜，`src/futures_intraday/`）
+
+在 `futures` 分支新增独立低耦合的日内短线期货建模模块 `src/futures_intraday/`（`config.py` / `features.py` / `model.py` / `backtest.py` / `trainer.py`）与统一入口脚本 `scripts/run_futures_intraday.py`，基于比例向后复权后的 RTH 5 分钟/15 分钟期货数据训练 **多尺度因果卷积 + Patch 时序与跨品种注意力网络（`IntradayFuturesTransformer`）**：
+
+- **纯日内量价微观特征（24 通道，零隔夜跳空污染）**：包含 1/3/6/12/24 根短线动量与加速、当日累计 VWAP 偏离与斜率、K 线实体/上下影线/收盘位置订单流代理、成交量异动与带方向量能净流入、量价相关性、日内通道位置及日内时间节律；全部特征严格按交易日（`America/New_York`）清零隔夜跳空并做因果扩展窗口标准化。
+- **双重硬锁「零隔夜」与 3 成做空上限**：
+  1. 训练标签仅在同交易日内有效（跨收盘标签全部屏蔽），模型训练期间不接触任何隔夜收益；
+  2. 回测与实盘信号在每日收盘前 `flatten_bars_before_close` 根 K 线强制全平归零，并断言 `overnight_position_violations == 0`；空头敞口硬封顶 `max_short_ratio <= 0.30`。
+
+```bash
+# 推荐：15m 20 品种长历史 + 尾盘平仓目标 + 持仓缓冲（6 折滚动样本外 × 3 种子集成，默认 30% 空头上限 + 分级 IBKR 费率）
+$PY scripts/run_futures_intraday.py all \
+    --timeframe 15m --target-mode to_close --lookback 32 \
+    --rebalance-bars 4 --flatten-bars 1 --signal-threshold 0.45 --exit-threshold 0.05 \
+    --short-ratio 0.30 --folds 6 --ensemble 3 \
+    --out-dir src/strategies/output/runs/20261229_futures_intraday_15m_20sym
+
+# 复用已保存的 oos_scores.npy 快速调参复测（调仓间隔 / 阈值 / 固定费率）
+$PY scripts/run_futures_intraday.py rebacktest \
+    --timeframe 15m --target-mode to_close \
+    --out-dir src/strategies/output/runs/20261229_futures_intraday_15m_20sym \
+    --rebalance-bars 4 --signal-threshold 0.45 --exit-threshold 0.05
+
+# 基于 final_model.pt 生成最新日内目标权重（收盘前自动强制空仓）
+$PY scripts/run_futures_intraday.py signal \
+    --timeframe 15m --target-mode to_close \
+    --out-dir src/strategies/output/runs/20261229_futures_intraday_15m_20sym
+```
+
+> 2026-12-28 RTX 5090 首轮 5 分钟线基线实测（`runs/20261228_futures_intraday_5m`，14 品种 `510` 交易日，`horizon=6` / 30m 固定窗口）：严格零隔夜（`0` 违规），5 折全局样本外 IC **`+0.01158`**，毛总收益 **`+4.75%`**（毛 Sharpe `+0.383`）；但 15 分钟高频换仓致日均换手高达 `7.85x`，扣 1.5 bps 后净收益被摩擦吞噬至 `-28.98%`，且 `MBT (-6.65%)` 拖累显著。
+>
+> 2026-12-29 RTX 5090 **v2 升级实测（`runs/20261229_futures_intraday_15m_20sym`）**：切换为 **`15m` 20 个跨大类高流动性主力品种**（剔除 `MBT` 与零量金属，新增农产品/长债/布伦特，全池并集时间轴覆盖 `2022-07-06 ~ 2026-12-11` 共 **`936` 交易日 / `25,969` 根 15m K 线**）+ **尾盘平仓目标（`--target-mode to_close`）** + **持仓缓冲（`--exit-threshold 0.05`）** + **分级 IBKR 费率（均 `0.78 bps/边`）**，6 折滚动样本外（`2024-09-24 ~ 2026-12-11`，`559` 交易日，耗时 `211s`，严格零隔夜、`max_short=0.30`）：
+> - **`reb=4, thr=0.45`（高确信开仓，日均换手降至 `1.79x`，平均总仓位仅 `0.36x`）**：扣费后净总收益 **`+6.35%`**、**净 Sharpe `+0.595`**、**净 Sortino `+0.728`**、**最大回撤仅 `-4.62%`**、日胜率 **`51.91%`**（扣费前毛总收益 **`+14.61%`** / 毛 Sharpe **`+1.288`**）；
+> - **宽参数稳健性**：改用更严苛的统一 `1.0 bps/边` 费率净收益仍为 **`+3.69%`**（净 Sharpe `+0.360` / MaxDD `-5.03%`）；在 `reb=4, thr=0.55`（净 Sharpe `+0.568` / MaxDD `-4.09%`）与 `reb=8, thr=0.45`（净收益 `+5.11%` / 净 Sharpe `+0.448`）下均稳定保持正净收益。
+
+### 2.15 期货隔夜波段模型：26 年日线 CTA（`src/futures_cta/`）与 24h `15m_eth` 扩展
+
+放开隔夜持仓后，直接解锁本地 **26 年跨周期日线库（`data/futures_daily/futures_daily_combined.csv`，`2000–2026`）** 与 **203 万行全天候延长时段分钟库（`data/futures_15m_eth/`）**，均严格保持 **30% 空头硬上限（`max_short_ratio <= 0.30`）** 与分品种真实 IBKR 费率：
+
+```bash
+# 路线 A：26 年 24 品种日线 CTA 短波段模型（2000-2026，15 年滚动样本外 2012-2026，自动免疫 2020 负油价与跳空脏点）
+$PY scripts/run_futures_cta.py all \
+    --horizon 5 --rebalance-days 3 --signal-threshold 0.35 --exit-threshold 0.05 \
+    --short-ratio 0.30 --ensemble 3 --epochs 28 \
+    --out-dir src/strategies/output/runs/20261229_futures_cta_daily_26y
+
+# 路线 A 增强：四路数据联合训练（增强市场隐含宏观 + 日线 + 15m/ETH + 5m 日级聚合，不截断 26 年历史）
+$PY scripts/run_futures_cta.py all --with-all-multi-scale \
+    --out-dir src/strategies/output/runs/20261229_futures_cta_v2_28sym_multiscale
+
+# 路线 B：24 小时全天候 15m_eth（203 万行，20 品种）允许隔夜 4h 波段模型
+$PY scripts/run_futures_intraday.py all \
+    --timeframe 15m_eth --allow-overnight \
+    --lookback 48 --horizon 16 --rebalance-bars 16 --purge-gap 96 \
+    --signal-threshold 0.45 --exit-threshold 0.05 --short-ratio 0.30 \
+    --folds 6 --ensemble 2 --epochs 20 --batch-size 256 \
+    --out-dir src/strategies/output/runs/20261229_futures_15m_eth_overnight
+```
+
+> 2026-12-29 RTX 5090 双路线实测结果（均严格 30% 空头上限 + 分级真实 IBKR 费率）：
+> - **🏆 最强期货模型 · 路线 A（26 年 24 品种日线 CTA 纯神经网络 5 日短波段，`runs/20261229_futures_cta_daily_26y`，`2012–2026` 整 15 年 `3,755` 交易日样本外）**：
+>   - **期货标准保证金目标波动率 `16%`（`max_gross=2.0x`，实测均仓仅 `1.23x`，`tsmom_blend=0.0`，`reb=3d, thr=0.35`）**：15 年扣费后净总收益 **`+251.52%`**、**净年化 `+8.80%`**（跑赢反波动率等权基准 `+1.95%` 达 `+6.85%/年`）、**净 Sharpe `+0.638`** / **净 Sortino `+0.929`** / MaxDD `-30.99%` / 日均换手仅 `0.236x`；15 年中 **12 年盈利（80% 年胜率）**，2018 熊市 `+18.95%`、2019 `+24.89%`、2022 股债双杀熊市 `+8.83%`、2024 `+20.36%`、2025 **`+28.23%`**、2026 **`+16.28%`**；
+>   - **无杠杆 `1.0x` 口径（均仓 `0.83x`）**：15 年扣费后净总收益 **`+102.75%`**（净年化 **`+4.86%`**，净 Sharpe `+0.466` / Sortino `+0.592` / MaxDD `-26.16%`）；
+>   - *消融教训（`runs/20261229_futures_cta_v2_28sym`）*：因 `futures_daily` 为 Yahoo 未做换月复权的连续合约，拉长至 `horizon=10` 日并叠入未复权 `252d` TSMOM 先验及低量 `PL/ZO/LBR` 会受换月跳空污染导致收益转负，证实 **24 主力品种 + 5 日短波段纯神经网络 + 因果目标波动率** 为当前最优架构。
+>   - **四路多周期联合训练实测（`src/futures_cta/intraday_rollup_features.py`，`--with-all-multi-scale`，`F=34 -> 47`，`runs/20261229_futures_cta_v2_28sym_multiscale`）**：在 `v2_28sym` 默认参数严格同口径下，接入 3 维零滞后市场隐含宏观（美债长短端利差 `ZB-ZT`、铜金比 `HG-GC`、油金比 `CL-GC`）+ `15m`（含 `ETH` 夜盘）日级结构聚合（4 维 + 掩码）+ `5m` 微观波动/尾盘聚合（4 维 + 掩码），不截断 26 年历史。2011–2026 样本外 **Global IC 从 `-0.01111` 翻正至 `+0.01093`**、净总收益从 `-64.97%` 翻正至 **`+1.49%`**（年化 `+6.48pp`）、净 Sharpe 从 `-0.371` 翻正至 **`+0.085`**、MaxDD 从 `-74.30%` 大幅收敛至 **`-47.79%`**（回撤缩减 `26.51pp`）、盈利品种由 `9/28` 增至 **`17/28`**（支持 `--enhanced-macro` / `--with-15m` / `--with-5m` / `--with-all-multi-scale` 独立开关）。
+> - **路线 B（`15m_eth` 203 万行允许隔夜波段，`runs/20261229_futures_15m_eth_overnight`，6 折滚动样本外）**：
+>   - `reb=16 (4h), thr=0.45`：扣费后净总收益 **`+10.29%`**（净年化 **`+3.88%`**，平均总仓位仅 `0.41x`），**净 Sharpe `+0.498`** / **净 Sortino `+0.705`** / MaxDD **`-10.75%`**，扣费前毛总收益 **`+23.72%`** / 毛 Sharpe **`+1.032`**。
+
+### 2.16 零重训提效：严格因果 MWU 在线多模型/多种子动态加权（`src/strategies/mwu_ensemble.py`）
+
+新增低耦合、模型无关的 **Fixed-Share MWU（乘性权重更新）** 在线专家加权核心模块 `src/strategies/mwu_ensemble.py` 与评测脚本 `scripts/run_mwu_ensemble.py`，直接复用已保存的 `oos_scores.npy` 几秒完成动态融合，无需重训：
+
+- **严格防未来函数（已通过扰动单元测试）**：第 `t` 日融合权重严格仅依赖 `<= t - signal_lag_days` 已结算的历史反馈（`StockFormer` 强制 `lag=2`，`FuturesCTA` 强制 `lag=1`）；采用 Fixed-Share 温和向均匀分布收缩（`share_alpha=0.02`）与硬权重下限（`min_weight=0.05`），确保牛熊切换时专家权重能快速自适应。
+
+```bash
+# StockFormer 日线 5 专家 MWU 在线动态加权（2015-2026 样本外，30% 空头上限 + SEC LSGate，扣 10bps）
+$PY scripts/run_mwu_ensemble.py stockformer \
+    --experts src/strategies/output/stock_former \
+              src/strategies/output/stock_former_full_pead_20261214 \
+              src/strategies/output/stock_former_full_macro_20261216 \
+              src/strategies/output/runs/20261221_full_all_macro \
+              src/strategies/output/runs/20261221_vix_buffett_boosted \
+    --short-ratio 0.30 --long-short-gate --cost-bps 10 --eta 2.0 --share-alpha 0.02 \
+    --out-dir src/strategies/output/runs/20261229_stockformer_mwu_5experts
+
+# FuturesCTA 多模型 MWU 评测（自动按共同品种与日期对齐）
+$PY scripts/run_mwu_ensemble.py futures_cta \
+    --experts src/strategies/output/runs/20261229_futures_cta_daily_26y \
+              src/strategies/output/runs/20261229_futures_cta_v2_28sym \
+    --max-gross 2.0 --target-vol 0.16 --rebalance-days 3 --signal-threshold 0.35
+```
+
+> 2026-12-29 零重训实测结果（`2015–2026` 整 12 年 `2,999` 交易日样本外，扣 10bps 成本，零未来函数）：
+> - **🏆 StockFormer 70/30 多空 + SEC LSGate（5 专家 MWU）**：12 年总收益 **`+320.63%`**、净年化 **`+12.83%`**、**净 Sharpe `+0.977`**、**MaxDD `-21.94%`**、**Calmar `+0.585`**（全面超越全部 5 个单模型及静态等权集成的 `+272.61% / Sharpe 0.884 / Calmar 0.470`，创全仓库日线多空 Calmar 新高）；
+> - **🏆 StockFormer 纯多头 Top-25（5 专家 MWU）**：12 年总收益 **`+1,227.70%`**、净年化 **`+24.27%`**、**净 Sharpe `+1.070`**、MaxDD `-44.45%`、Calmar **`+0.546`**（全面超越最强单模型 `+1,096.72% / Sharpe 1.007` 与静态等权 `+1,034.39%`）；
+> - **FuturesCTA 多周期对照与 MWU 结论（2026-12-29 实测）**：同架构（24 品种 × 34 通道含宏观 × 60 日回看）3 周期对比中 **`5 日`（`+115.11%` / Sharpe `0.399`）** 显著优于 `7 日`（`+50.89%` / `0.253`）与 `3 日`（`-23.96%`）；在 3 个正收益专家上慢速 Rank-IC MWU（`eta=0.35, alpha=0.005`）做到 `+94.42%`（Sharpe `0.363`），显著跑赢静态等权（`+64.07%` / `0.289`），但仍低于精简 24 通道纯量价 `5 日` 单模型冠军 `20261229_futures_cta_daily_26y`（**`+251.52%` / 年化 `+8.80%` / Sharpe `+0.638`**）。结论：**美股 499 股大截面必开 MWU，期货 24 品种小截面直接以精简 24 通道 5 日纯量价模型为主力**。
 
 ### 3. 做模型推理（`signal`，生成最新选股信号）
 
